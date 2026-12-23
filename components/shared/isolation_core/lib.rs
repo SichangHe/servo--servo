@@ -83,9 +83,14 @@ pub enum StorageRequest<W, S> {
     Other,
 }
 
-/// Grants of all script event loops, as sent by the constellation.
+/// Grants of all script event loops, as sent by the constellation. Only the verified functions
+/// change them:
+/// ```compile_fail,E0616
+/// let mut grants = isolation_core::StorageGrants::<u8, u8, u8>::new();
+/// grants.grants.clear();
+/// ```
 pub struct StorageGrants<L, W, S> {
-    pub grants: HashMap<L, StorageGrant<W, S>>,
+    grants: HashMap<L, StorageGrant<W, S>>,
 }
 
 pub open spec fn storage_allows<W, S>(g: StorageGrant<W, S>, webview: W, claimed: Option<S>) -> bool {
@@ -114,9 +119,9 @@ pub open spec fn storage_may_send_spec<L, W, S>(
 }
 
 impl<L: Eq + Hash + Copy, W: Eq + Hash + Copy, S: PartialEq> StorageGrants<L, W, S> {
-    pub open spec fn view(&self) -> Map<L, StorageGrant<W, S>> { self.grants@ }
+    pub closed spec fn view(&self) -> Map<L, StorageGrant<W, S>> { self.grants@ }
 
-    pub open spec fn wf(&self) -> bool {
+    pub closed spec fn wf(&self) -> bool {
         &&& hash_map_inv(&self.grants)
         &&& forall|el: L| #[trigger] self.grants@.contains_key(el) ==> hash_set_inv(&self.grants@[el].webviews)
     }
@@ -381,9 +386,14 @@ pub open spec fn route_view<'a, S, L>(r: Route<'a, S, L>) -> RouteSpec<S, L> {
     match r { Route::Drop => RouteSpec::Drop, Route::Partition(k) => RouteSpec::Partition(*k) }
 }
 
-/// Partition of each script event loop of one (public or private) group.
+/// Partition of each script event loop of one (public or private) group. Only the verified
+/// functions change them:
+/// ```compile_fail,E0616
+/// let mut grants = isolation_core::NetGrants::<u8, u8>::new();
+/// grants.grants.clear();
+/// ```
 pub struct NetGrants<L, S> {
-    pub grants: HashMap<L, NetGrant<S, L>>,
+    grants: HashMap<L, NetGrant<S, L>>,
 }
 
 impl<S: PartialEq, L> NetGrant<S, L> {
@@ -417,13 +427,22 @@ impl<S: PartialEq, L> NetGrant<S, L> {
 }
 
 impl<L: Eq + Hash + Copy, S: PartialEq> NetGrants<L, S> {
-    pub open spec fn view(&self) -> Map<L, NetGrant<S, L>> { self.grants@ }
+    pub closed spec fn view(&self) -> Map<L, NetGrant<S, L>> { self.grants@ }
 
     /// An opaque partition belongs to exactly one loop.
-    pub open spec fn inv(&self) -> bool {
+    pub closed spec fn inv(&self) -> bool {
         &&& hash_map_inv(&self.grants)
-        &&&         forall|el: L| #[trigger] self.view().contains_key(el) && self.view()[el].key is Opaque
+        &&& forall|el: L| #[trigger] self.view().contains_key(el) && self.view()[el].key is Opaque
             ==> self.view()[el].key == PartitionKey::<S, L>::Opaque(el)
+    }
+
+    /// What the lemmas below require of the grants holds for all grants made here.
+    pub proof fn lemma_opaque_keys_are_own(&self)
+        requires self.inv(),
+        ensures
+            forall|el: L| #[trigger] self.view().contains_key(el) && self.view()[el].key is Opaque
+                ==> self.view()[el].key == PartitionKey::<S, L>::Opaque(el),
+    {
     }
 
     pub fn new() -> (r: Self)
@@ -1276,6 +1295,17 @@ impl<L, P, N, C> SendersView<L, P, N, C> {
         }
     }
 
+    /// Without the sender `el`, its pipelines and its namespaces. Other senders keep everything,
+    /// also workers their clients: one may still speak for a document that `el` had.
+    pub open spec fn forgotten(self, el: L) -> Self {
+        SendersView {
+            workers: self.workers.remove(el),
+            loops: self.loops.remove(el),
+            homes: self.homes.restrict(self.homes.dom().filter(|p: P| self.homes[p].event_loop != el)),
+            namespaces: self.namespaces.restrict(self.namespaces.dom().filter(|n: N| self.namespaces[n] != el)),
+        }
+    }
+
     pub open spec fn admits<S, G, O>(self, el: L, pipeline: P, class: MessageClass, source: SourceFacts<S, G, O>,
         claims: Seq<Claim<L, P, N, S, G, O>>) -> bool {
         &&& self.source_ok(el, pipeline, class)
@@ -1298,7 +1328,13 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
     pub closed spec fn wf(&self) -> bool {
         &&& hash_map_inv(&self.senders) && hash_map_inv(&self.homes) && hash_map_inv(&self.namespaces)
         &&& forall|el: L| #[trigger] self.senders@.contains_key(el) ==> hash_map_inv(&self.senders@[el].clients)
-        // The lists that `forget` goes through name only what belongs to that sender.
+        // The lists that `forget` goes through name all that belongs to that sender, and only that.
+        &&& forall|p: P| #[trigger] self.homes@.contains_key(p) ==>
+            self.senders@.contains_key(self.homes@[p].event_loop)
+            && self.senders@[self.homes@[p].event_loop].pipelines@.contains(p)
+        &&& forall|n: N| #[trigger] self.namespaces@.contains_key(n) ==>
+            self.senders@.contains_key(self.namespaces@[n])
+            && self.senders@[self.namespaces@[n]].namespaces@.contains(n)
         &&& forall|el: L, i: int| #![trigger self.senders@[el].pipelines@[i]]
             self.senders@.contains_key(el) && 0 <= i < self.senders@[el].pipelines@.len() ==>
                 self.homes@.contains_key(self.senders@[el].pipelines@[i])
@@ -1378,6 +1414,17 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
             let then = old(self).view();
             assert(now.workers =~= then.workers);
             assert(now.loops =~= then.loops);
+            assert forall|x: P| #[trigger] self.homes@.contains_key(x) implies
+                self.senders@.contains_key(self.homes@[x].event_loop) && self.senders@[self.homes@[x].event_loop].pipelines@.contains(x) by {
+                let list = self.senders@[self.homes@[x].event_loop].pipelines@;
+                if old(self).homes@.contains_key(x) {
+                    let before = old(self).senders@[self.homes@[x].event_loop].pipelines@;
+                    let k = choose|k: int| 0 <= k < before.len() && before[k] == x;
+                    assert(list[k] == x);
+                } else {
+                    assert(list[list.len() - 1] == x);
+                }
+            }
         }
         !worker
     }
@@ -1403,6 +1450,17 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
             let then = old(self).view();
             assert(now.workers =~= then.workers);
             assert(now.loops =~= then.loops);
+            assert forall|x: N| #[trigger] self.namespaces@.contains_key(x) implies
+                self.senders@.contains_key(self.namespaces@[x]) && self.senders@[self.namespaces@[x]].namespaces@.contains(x) by {
+                let list = self.senders@[self.namespaces@[x]].namespaces@;
+                if old(self).namespaces@.contains_key(x) {
+                    let before = old(self).senders@[self.namespaces@[x]].namespaces@;
+                    let k = choose|k: int| 0 <= k < before.len() && before[k] == x;
+                    assert(list[k] == x);
+                } else {
+                    assert(list[list.len() - 1] == x);
+                }
+            }
         }
         true
     }
@@ -1438,28 +1496,24 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
         worker
     }
 
-    /// The channel of `el` is closed and empty: no message of it can follow. What belongs to
-    /// other senders does not change.
+    /// The channel of `el` is closed and empty: no message of it can follow.
     pub fn forget(&mut self, el: L)
         requires lawful_ids::<L, P, N>(), old(self).wf(),
         ensures
             final(self).wf(),
-            !final(self).view().loops.contains(el), !final(self).view().workers.contains_key(el),
-            forall|p: P| #![trigger final(self).view().homes.contains_key(p)]
-                old(self).view().homes.contains_key(p) && old(self).view().homes[p].event_loop != el ==>
-                    final(self).view().homes.contains_key(p)
-                    && final(self).view().homes[p] == old(self).view().homes[p],
-            forall|p: P| #![trigger final(self).view().homes.contains_key(p)]
-                final(self).view().homes.contains_key(p) ==> old(self).view().homes.contains_key(p)
-                    && final(self).view().homes[p] == old(self).view().homes[p],
-            forall|n: N| #![trigger final(self).view().namespaces.contains_key(n)]
-                old(self).view().namespaces.contains_key(n) && old(self).view().namespaces[n] != el ==>
-                    final(self).view().namespaces.contains_key(n)
-                    && final(self).view().namespaces[n] == old(self).view().namespaces[n],
-            forall|o: L| #![trigger final(self).view().loops.contains(o)]
-                o != el ==> final(self).view().loops.contains(o) == old(self).view().loops.contains(o),
+            final(self).view() == old(self).view().forgotten(el),
     {
-        let Some(entry) = self.senders.remove(&el) else { return };
+        let Some(entry) = self.senders.remove(&el) else {
+            proof {
+                let now = self.view();
+                let then = old(self).view().forgotten(el);
+                assert(now.workers =~= then.workers);
+                assert(now.loops =~= then.loops);
+                assert(now.homes =~= then.homes);
+                assert(now.namespaces =~= then.namespaces);
+            }
+            return;
+        };
         let mut i: usize = 0;
         while i < entry.pipelines.len()
             invariant
@@ -1475,6 +1529,9 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
                 forall|p: P| #![trigger self.homes@.contains_key(p)]
                     self.homes@.contains_key(p) ==> old(self).homes@.contains_key(p)
                         && self.homes@[p] == old(self).homes@[p],
+                forall|p: P| #![trigger self.homes@.contains_key(p)]
+                    self.homes@.contains_key(p) && self.homes@[p].event_loop == el ==>
+                        exists|k: int| i <= k < entry.pipelines@.len() && entry.pipelines@[k] == p,
             decreases entry.pipelines@.len() - i,
         {
             assert(old(self).senders@[el].pipelines@[i as int] == entry.pipelines@[i as int]);
@@ -1495,7 +1552,7 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
                         homes@.contains_key(p),
                 forall|p: P| #![trigger homes@.contains_key(p)]
                     homes@.contains_key(p) ==> old(self).homes@.contains_key(p)
-                        && homes@[p] == old(self).homes@[p],
+                        && homes@[p] == old(self).homes@[p] && homes@[p].event_loop != el,
                 hash_map_inv(&self.senders), hash_map_inv(&self.namespaces),
                 forall|n: N| #![trigger self.namespaces@.contains_key(n)]
                     old(self).namespaces@.contains_key(n) && old(self).namespaces@[n] != el ==>
@@ -1503,6 +1560,9 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
                 forall|n: N| #![trigger self.namespaces@.contains_key(n)]
                     self.namespaces@.contains_key(n) ==> old(self).namespaces@.contains_key(n)
                         && self.namespaces@[n] == old(self).namespaces@[n],
+                forall|n: N| #![trigger self.namespaces@.contains_key(n)]
+                    self.namespaces@.contains_key(n) && self.namespaces@[n] == el ==>
+                        exists|k: int| j <= k < entry.namespaces@.len() && entry.namespaces@[k] == n,
             decreases entry.namespaces@.len() - j,
         {
             assert(old(self).senders@[el].namespaces@[j as int] == entry.namespaces@[j as int]);
@@ -1528,6 +1588,12 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
                 assert(old(self).namespaces@.contains_key(n) && old(self).namespaces@[n] == o);
                 assert(self.namespaces@.contains_key(n));
             }
+            let now = self.view();
+            let then = old(self).view().forgotten(el);
+            assert(now.workers =~= then.workers);
+            assert(now.loops =~= then.loops);
+            assert(now.homes =~= then.homes);
+            assert(now.namespaces =~= then.namespaces);
         }
     }
 
@@ -1659,6 +1725,43 @@ pub proof fn lemma_only_home_speaks_for_pipeline<L, P, N, C, S, G, O>(
             && claims[i] != Claim::<L, P, N, S, G, O>::Owned(Some(home)),
 {
     if 0 <= i < claims.len() { assert(s.claim_ok(sender, source, claims[i])); }
+}
+
+/// Of a forgotten sender, no message is accepted, and nobody can name its pipelines as their own
+/// or make ids in its namespaces.
+pub proof fn lemma_forgotten_sender_is_gone<L, P, N, C, S, G, O>(
+    s: SendersView<L, P, N, C>, gone: L, sender: L, pipeline: P, class: MessageClass,
+    source: SourceFacts<S, G, O>, claims: Seq<Claim<L, P, N, S, G, O>>, i: int, theirs: P, namespace: N)
+    requires
+        s.forgotten(gone).admits(sender, pipeline, class, source, claims),
+        s.homes.contains_key(theirs), s.homes[theirs].event_loop == gone,
+        s.namespaces.contains_key(namespace), s.namespaces[namespace] == gone,
+    ensures
+        sender != gone,
+        pipeline == theirs && !(class is Sourceless) ==> class is AnySender && s.workers.contains_key(sender),
+        0 <= i < claims.len() ==> claims[i] != Claim::<L, P, N, S, G, O>::Pipeline(theirs)
+            && !makes_id_in(claims[i], namespace),
+{
+    if 0 <= i < claims.len() { assert(s.forgotten(gone).claim_ok(sender, source, claims[i])); }
+}
+
+/// Forgetting a sender removes its pipelines and namespaces, and nothing of another sender.
+pub proof fn lemma_forgetting_changes_no_other_sender<L, P, N, C>(
+    s: SendersView<L, P, N, C>, gone: L, other: L, pipeline: P, namespace: N)
+    requires other != gone,
+    ensures ({
+        let after = s.forgotten(gone);
+        &&& after.homes.contains_key(pipeline) <==>
+            s.homes.contains_key(pipeline) && s.homes[pipeline].event_loop != gone
+        &&& after.homes.contains_key(pipeline) ==> after.homes[pipeline] == s.homes[pipeline]
+        &&& after.namespaces.contains_key(namespace) <==>
+            s.namespaces.contains_key(namespace) && s.namespaces[namespace] != gone
+        &&& after.namespaces.contains_key(namespace) ==> after.namespaces[namespace] == s.namespaces[namespace]
+        &&& after.loops.contains(other) == s.loops.contains(other)
+        &&& after.workers.contains_key(other) == s.workers.contains_key(other)
+        &&& after.workers.contains_key(other) ==> after.workers[other] == s.workers[other]
+    }),
+{
 }
 
 /// An accepted origin is opaque or of the site that the source pipeline was granted, or, where
@@ -1933,10 +2036,93 @@ pub open spec fn port_run<L, P>(ports: Map<P, PortView<L>>, steps: Seq<PortStep<
     if steps.len() == 0 { ports } else { port_step(port_run(ports, steps.drop_last()), steps.last()) }
 }
 
-/// Ids are made in the namespace of one sender, so `owner` alone can create `port`.
+/// `owner` alone created `port`. This follows from the claims of the messages that create ports:
+/// see [`lemma_admitted_ports_have_one_creator`].
 pub open spec fn only_created_by<L, P>(steps: Seq<PortStep<L, P>>, owner: L, port: P) -> bool {
     forall|i: int| 0 <= i < steps.len() && (#[trigger] steps[i]) is Create && steps[i]->Create_1 == port
         ==> steps[i]->Create_0 == owner
+}
+
+/// A message that the constellation accepted, and what it knew about the senders at that time.
+#[cfg(verus_keep_ghost)]
+pub ghost struct AdmittedMessage<L, P, N, C, S, G, O> {
+    pub senders: SendersView<L, P, N, C>,
+    pub sender: L,
+    pub pipeline: P,
+    pub class: MessageClass,
+    pub source: SourceFacts<S, G, O>,
+    pub claims: Seq<Claim<L, P, N, S, G, O>>,
+}
+
+/// If `step` creates a port, then for the accepted message `m`, whose sender claimed to make ids
+/// in the namespace of the port. The constellation does so for `NewMessagePort`, and creates ports
+/// for nothing else (by reading, not verified).
+pub open spec fn creation_admitted<L, P, N, C, S, G, O, Q>(
+    m: AdmittedMessage<L, P, N, C, S, G, O>, step: PortStep<L, Q>, namespace_of: spec_fn(Q) -> N) -> bool {
+    step is Create ==> m.sender == step->Create_0
+        && m.senders.admits(m.sender, m.pipeline, m.class, m.source, m.claims)
+        && m.claims.contains(Claim::New(namespace_of(step->Create_1)))
+}
+
+/// Nobody but `owner` makes ids in `namespace`.
+pub open spec fn namespace_only_of<L, P, N, C>(s: SendersView<L, P, N, C>, owner: L, namespace: N) -> bool {
+    s.namespaces.contains_key(namespace) ==> s.namespaces[namespace] == owner
+}
+
+/// A namespace stays with its owner whatever happens to the senders, provided that nobody else is
+/// given it after its owner was forgotten. That is assumed: `ScriptSenders` does not remember
+/// it, but the constellation counts up to get a new namespace. (Other changes of the senders do
+/// not touch the namespaces.)
+pub proof fn lemma_namespace_keeps_its_owner<L, P, N, C>(
+    s: SendersView<L, P, N, C>, owner: L, namespace: N, el: L, new: N)
+    requires
+        namespace_only_of(s, owner, namespace),
+        new == namespace ==> el == owner,
+    ensures
+        namespace_only_of(s.forgotten(el), owner, namespace),
+        namespace_only_of(SendersView { namespaces: s.namespaces.insert(new, el), ..s }, owner, namespace),
+{
+}
+
+/// Whatever messages are accepted, only the sender with the namespace of a port created it.
+pub proof fn lemma_admitted_ports_have_one_creator<L, P, N, C, S, G, O, Q>(
+    messages: Seq<AdmittedMessage<L, P, N, C, S, G, O>>, steps: Seq<PortStep<L, Q>>,
+    namespace_of: spec_fn(Q) -> N, owner: L, port: Q)
+    requires
+        messages.len() == steps.len(),
+        forall|i: int| 0 <= i < steps.len() ==> creation_admitted(messages[i], #[trigger] steps[i], namespace_of),
+        forall|i: int| 0 <= i < messages.len() ==>
+            namespace_only_of((#[trigger] messages[i]).senders, owner, namespace_of(port)),
+    ensures only_created_by(steps, owner, port),
+{
+    assert forall|i: int| 0 <= i < steps.len() && (#[trigger] steps[i]) is Create && steps[i]->Create_1 == port
+        implies steps[i]->Create_0 == owner by {
+        let m = messages[i];
+        assert(creation_admitted(m, steps[i], namespace_of));
+        let claim = Claim::<L, P, N, S, G, O>::New(namespace_of(port));
+        let k = choose|k: int| 0 <= k < m.claims.len() && m.claims[k] == claim;
+        assert(m.senders.claim_ok(m.sender, m.source, m.claims[k]));
+    }
+}
+
+/// [`lemma_unsent_port_stays_private`] for ports that are created by accepted messages.
+pub proof fn lemma_admitted_unsent_port_stays_private<L, P, N, C, S, G, O, Q>(
+    messages: Seq<AdmittedMessage<L, P, N, C, S, G, O>>, ports: Map<Q, PortView<L>>, steps: Seq<PortStep<L, Q>>,
+    namespace_of: spec_fn(Q) -> N, owner: L, other: L, port: Q)
+    requires
+        !ports.contains_key(port) || ports[port] == new_port(owner),
+        messages.len() == steps.len(),
+        forall|i: int| 0 <= i < steps.len() ==> creation_admitted(messages[i], #[trigger] steps[i], namespace_of),
+        forall|i: int| 0 <= i < messages.len() ==>
+            namespace_only_of((#[trigger] messages[i]).senders, owner, namespace_of(port)),
+        forall|i: int| 0 <= i < steps.len() ==> #[trigger] steps[i] != PortStep::Post(owner, port),
+        other != owner,
+    ensures
+        !port_used(port_run(ports, steps), other, port),
+        !port_held(port_run(ports, steps), other, port),
+{
+    lemma_admitted_ports_have_one_creator(messages, steps, namespace_of, owner, port);
+    lemma_unsent_port_stays_private(ports, steps, owner, other, port);
 }
 
 /// A port that `owner` made and never sends away stays its own, whatever other loops create or
