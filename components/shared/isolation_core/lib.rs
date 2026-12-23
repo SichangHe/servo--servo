@@ -1126,8 +1126,9 @@ pub proof fn lemma_navigation_hop_partition<S, L>(
 {
 }
 
-/// A response that an event loop hands over, so could have forged, never runs with the
-/// channels of any site.
+/// A sandboxed response that an event loop hands over, so could have forged, never runs with the
+/// channels of any site. This is only about responses that are handed over in this way: for content
+/// in a request to navigate, see `load_content`.
 pub proof fn lemma_handed_over_response_is_opaque<S>(before: DocumentSite<S>, from: Option<S>)
     ensures
         before.after_move_spec(NavigationMove::SandboxedResponse { from }) is Some

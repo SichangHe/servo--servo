@@ -763,8 +763,10 @@ fn protocol_handler_page() {
     browser.eval(page, "document.cookie = 'key=1; path=/'");
     page.load(Url::parse("web+test:hello").unwrap());
     let expected = format!("{handler}hello,handler");
+    // Before the page is loaded, it can have no body.
     browser.wait_for("handler", || {
-        browser.eval(page, "[document.URL, document.body.textContent]") == expected
+        let script = "String([document.URL, document.body.textContent])";
+        browser.evaluate_now(page, script) == Ok(JSValue::String(expected.clone()))
     });
     assert_eq!(browser.eval(page, READ), "key=1,,");
     browser.finish();
