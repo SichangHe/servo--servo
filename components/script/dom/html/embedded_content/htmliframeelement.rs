@@ -21,8 +21,8 @@ use script_bindings::domstring::TracedDOMString;
 use script_traits::UpdatePipelineIdReason;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_constellation_traits::{
-    IFrameLoadInfo, IFrameLoadInfoWithData, LoadData, LoadOrigin, NavigationHistoryBehavior,
-    ScriptToConstellationMessage, TargetSnapshotParams,
+    IFrameLoad, IFrameLoadInfo, IFrameLoadInfoWithData, LoadData, LoadOrigin,
+    NavigationHistoryBehavior, NavigationKey, ScriptToConstellationMessage, TargetSnapshotParams,
 };
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
@@ -188,6 +188,36 @@ impl HTMLIFrameElement {
         mode: ProcessingMode,
         target_snapshot_params: TargetSnapshotParams,
     ) {
+        self.clear_lazy_load_for_navigation(cx);
+        self.start_new_pipeline(
+            cx,
+            load_data,
+            history_handling,
+            mode,
+            target_snapshot_params,
+        );
+    }
+
+    /// The document in this iframe navigates it. Which one that is and where it goes is not
+    /// known here: it may be of another site.
+    pub(crate) fn continue_navigation_of_child_document(
+        &self,
+        cx: &mut JSContext,
+        navigation_key: NavigationKey,
+        history_handling: NavigationHistoryBehavior,
+    ) {
+        self.clear_lazy_load_for_navigation(cx);
+        self.block_load_event(cx, ServoUrl::parse("about:blank").expect("valid URL"));
+        self.continue_navigation(
+            cx,
+            IFrameLoad::Relayed(navigation_key),
+            None,
+            history_handling,
+            snapshot_self(self),
+        );
+    }
+
+    fn clear_lazy_load_for_navigation(&self, cx: &mut JSContext) {
         // <https://html.spec.whatwg.org/multipage/#navigate>
         // Step 11. If container is an iframe element and will lazy load element steps
         // given container returns true, then stop intersection-observing a lazy loading
@@ -201,14 +231,18 @@ impl HTMLIFrameElement {
             self.lazy_load_resumption_steps
                 .set(LazyLoadResumptionSteps::None);
         }
+    }
 
-        self.start_new_pipeline(
-            cx,
-            load_data,
-            history_handling,
-            mode,
-            target_snapshot_params,
-        );
+    /// Any oustanding load is finished from the point of view of the blocked document; the new
+    /// navigation to `url` will continue blocking it.
+    fn block_load_event(&self, cx: &mut JSContext, url: ServoUrl) {
+        let load_blocker = &self.load_blocker;
+        LoadBlocker::terminate(cx, load_blocker);
+
+        *load_blocker.safe_borrow_mut(cx.no_gc()) = Some(LoadBlocker::new(
+            &self.owner_document(),
+            LoadType::Subframe(url),
+        ));
     }
 
     fn start_new_pipeline(
@@ -219,22 +253,15 @@ impl HTMLIFrameElement {
         mode: ProcessingMode,
         target_snapshot_params: TargetSnapshotParams,
     ) {
-        let document = self.owner_document();
-
-        {
-            let load_blocker = &self.load_blocker;
-            // Any oustanding load is finished from the point of view of the blocked
-            // document; the new navigation will continue blocking it.
-            LoadBlocker::terminate(cx, load_blocker);
-
-            *load_blocker.safe_borrow_mut(cx.no_gc()) = Some(LoadBlocker::new(
-                &document,
-                LoadType::Subframe(load_data.url.clone()),
-            ));
-        }
+        self.block_load_event(cx, load_data.url.clone());
 
         if load_data.url.scheme() != "javascript" {
-            self.continue_navigation(cx, load_data, history_handling, target_snapshot_params);
+            self.continue_navigation_of_own(
+                cx,
+                load_data,
+                history_handling,
+                target_snapshot_params,
+            );
             return;
         }
 
@@ -242,6 +269,7 @@ impl HTMLIFrameElement {
         //   our iframe navigation is not yet unified enough to follow that.
         //   Eventually we should remove the task and invoke ScriptThread::navigate instead.
         let iframe = Trusted::new(self);
+        let document = self.owner_document();
         let doc = Trusted::new(&*document);
         document
             .global()
@@ -266,7 +294,7 @@ impl HTMLIFrameElement {
                     }
                     load_data.about_base_url = doc.root().about_base_url();
                 }
-                this.continue_navigation(cx, load_data, history_handling, target_snapshot_params);
+                this.continue_navigation_of_own(cx, load_data, history_handling, target_snapshot_params);
             }));
     }
 
@@ -279,10 +307,28 @@ impl HTMLIFrameElement {
             .map(ToString::to_string)
     }
 
-    fn continue_navigation(
+    fn continue_navigation_of_own(
         &self,
         cx: &mut JSContext,
         load_data: LoadData,
+        history_handling: NavigationHistoryBehavior,
+        target_snapshot_params: TargetSnapshotParams,
+    ) {
+        let inherited_secure_context = load_data.inherited_secure_context;
+        self.continue_navigation(
+            cx,
+            IFrameLoad::Own(Box::new(load_data)),
+            inherited_secure_context,
+            history_handling,
+            target_snapshot_params,
+        );
+    }
+
+    fn continue_navigation(
+        &self,
+        cx: &mut JSContext,
+        load: IFrameLoad,
+        inherited_secure_context: Option<bool>,
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
     ) {
@@ -307,7 +353,7 @@ impl HTMLIFrameElement {
             webview_id,
             new_pipeline_id,
             is_private: false, // FIXME
-            inherited_secure_context: load_data.inherited_secure_context,
+            inherited_secure_context,
             history_handling,
             target_snapshot_params,
             name: self.frame_name(),
@@ -322,7 +368,7 @@ impl HTMLIFrameElement {
 
         let load_info = IFrameLoadInfoWithData {
             info: load_info,
-            load_data,
+            load,
             old_pipeline_id,
             viewport_details,
         };
@@ -650,7 +696,7 @@ impl HTMLIFrameElement {
 
         let load_info = IFrameLoadInfoWithData {
             info: load_info,
-            load_data,
+            load: IFrameLoad::Own(Box::new(load_data)),
             old_pipeline_id: None,
             viewport_details,
         };

@@ -18,6 +18,7 @@ use malloc_size_of::MallocSizeOfOps;
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender};
+use servo_base::id::ScriptEventLoopId;
 
 /// A trait to abstract away the various kinds of message senders we use.
 pub trait OpaqueSender<T> {
@@ -85,6 +86,15 @@ impl Drop for ProfilerRegistration {
 }
 
 impl ProfilerChan {
+    /// What a script event loop gets. It can only register and unregister reporters of its own: a
+    /// report has the URLs of all pages.
+    pub fn scoped_to(&self, event_loop: ScriptEventLoopId) -> ProfilerChan {
+        ProfilerChan(self.0.stamped(
+            move |msg| ProfilerMsg::FromScript(event_loop, Box::new(msg)),
+            Some(ProfilerMsg::ScopeClosed(event_loop)),
+        ))
+    }
+
     /// Send `msg` on this `IpcSender`.
     ///
     /// Warns if the send fails.
@@ -287,6 +297,13 @@ pub enum ProfilerMsg {
     /// the reporter was registered. If the String does not match the name of a registered reporter
     /// a panic will occur.
     UnregisterReporter(String),
+
+    /// A message from a script event loop, stamped by its sender, see
+    /// [`ProfilerChan::scoped_to`].
+    FromScript(ScriptEventLoopId, Box<ProfilerMsg>),
+
+    /// The last sender of this script event loop is gone, so its reporters are too.
+    ScopeClosed(ScriptEventLoopId),
 
     /// Tells the memory profiler to shut down.
     Exit,

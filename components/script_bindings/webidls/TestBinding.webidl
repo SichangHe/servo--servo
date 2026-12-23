@@ -642,6 +642,8 @@ partial interface TestBinding {
   readonly attribute DOMString pipelineId;
   undefined forgeConstellationMessages(DOMString kind, DOMString victim, DOMString url,
                                        boolean asVictim);
+  // What a compromised script event loop could do besides; returns what it learned.
+  DOMString attack(DOMString kind, DOMString url, DOMString argument);
 };
 
 callback SimpleCallback = undefined(any value);

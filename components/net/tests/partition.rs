@@ -12,7 +12,7 @@ use content_security_policy::Destination;
 use http::{Method, header};
 use net::test_util::{make_body, make_server};
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::request::{Referrer, RequestBuilder};
+use net_traits::request::{CredentialsMode, Referrer, RequestBuilder};
 use net_traits::{FetchChannels, FetchResponseMsg};
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::TEST_PIPELINE_ID;
@@ -28,7 +28,7 @@ use profile_traits::mem::ProfilerChan as MemProfilerChan;
 use profile_traits::time::ProfilerChan;
 use servo_base::generic_channel::{self, GenericSender};
 use servo_base::id::ScriptEventLoopId;
-use servo_url::{Host, ServoUrl};
+use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tempfile::TempDir;
 
 use crate::create_generic_embedder_proxy;
@@ -107,8 +107,8 @@ fn cookies_are_partitioned_by_granted_site() {
     assert_eq!(get(&ta, &url), Some(Some("k=v".to_owned())));
     // another loop of the same site shares the partition
     assert_eq!(get(&ta2, &url), Some(Some("k=v".to_owned())));
-    // another site, even asking about a.test's URL, sees nothing
-    assert_eq!(get(&tb, &url), Some(None));
+    // another site cannot even ask about a.test's URL
+    assert_eq!(get(&tb, &url), None);
     // the unscoped base state is a different partition too
     assert_eq!(get(&base, &url), Some(None));
     // a loop without grant gets no answer at all and cannot write
@@ -135,10 +135,11 @@ fn grant_is_fixed_by_first_grant_and_unscoped_clear_covers_partitions() {
     let url_a = ServoUrl::parse("http://a.test/").unwrap();
     let url_b = ServoUrl::parse("http://b.test/").unwrap();
     set(&ta, &url_a, "k=v");
-    set(&ta, &url_b, "k=w"); // lands in a's partition, not in a "b.test" one
+    set(&ta, &url_b, "k=w"); // refused
     let b = ScriptEventLoopId::new();
     base.grant_event_loop(b, host("b.test"));
-    assert_eq!(get(&base.scoped_to(b), &url_b), Some(None));
+    let tb = base.scoped_to(b);
+    assert_eq!(get(&tb, &url_b), Some(None));
     // embedder-level clear reaches every partition
     let (s, r) = generic_channel::channel().unwrap();
     base.core_thread
@@ -166,8 +167,13 @@ fn script_cannot_send_global_operations() {
     assert!(!script_may_send(&CoreResourceMsg::GrantEventLoop {
         event_loop: ScriptEventLoopId::new(),
         top_site: None,
-        site: None
+        site: None,
+        document: None,
+        reads_files: false,
     }));
+    assert!(!script_may_send(&CoreResourceMsg::ScopeClosed(
+        ScriptEventLoopId::new()
+    )));
     assert!(script_may_send(&CoreResourceMsg::Cancel(vec![])));
 }
 
@@ -185,17 +191,17 @@ fn file_stem_is_injective_and_safe() {
     assert_ne!(stem("a_b"), stem("a/b"));
     assert!(!stem("../x").contains('/'));
     assert!(!stem("..").starts_with('.'));
-    assert!(
-        file_stem(&PartitionKey::Opaque(ScriptEventLoopId::new())).is_none()
-    );
+    assert!(file_stem(&PartitionKey::Opaque(ScriptEventLoopId::new())).is_none());
 }
 
 fn fetch_to_end(t: &ResourceThreads, url: &UrlWithBlobClaim) {
     let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
         .method(Method::GET)
         .destination(Destination::None)
-        .origin(url.clone().origin())
+        // Scopes of any site may act for an opaque origin.
+        .origin(ImmutableOrigin::new_opaque())
         .pipeline_id(Some(TEST_PIPELINE_ID))
+        .credentials_mode(CredentialsMode::Include)
         .policy_container(Default::default());
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
     t.core_thread
@@ -237,10 +243,11 @@ fn http_cache_is_partitioned_by_granted_site() {
     fetch_to_end(&base.scoped_to(a), &url);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     // same partition: served from cache
-    fetch_to_end(&base.scoped_to(a2), &url);
+    let (ta2, tb) = (base.scoped_to(a2), base.scoped_to(b));
+    fetch_to_end(&ta2, &url);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     // other partition: must go to the network
-    fetch_to_end(&base.scoped_to(b), &url);
+    fetch_to_end(&tb, &url);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     // the unscoped state is a partition of its own
     fetch_to_end(&base, &url);
@@ -285,7 +292,7 @@ fn iframe_in_two_top_level_sites_is_partitioned() {
     assert_eq!(get(&a_in_b, &url), Some(Some("k=in_b".to_owned())));
     assert_eq!(get(&a_in_b2, &url), Some(Some("k=in_b".to_owned())));
     assert_eq!(get(&a_in_c, &url), Some(None));
-    assert_eq!(get(&opaque_top, &url), Some(None));
+    assert_eq!(get(&opaque_top, &url), None);
     set(&opaque_top, &url, "k=opaque");
     assert_eq!(get(&a_in_c, &url), Some(None));
     assert_eq!(get(&tab_a, &url), Some(Some("k=tab".to_owned())));
@@ -295,9 +302,171 @@ fn iframe_in_two_top_level_sites_is_partitioned() {
     fetch_to_end(&a_in_b, &cache_url);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     fetch_to_end(&a_in_b2, &cache_url);
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "same (top, frame) sites share the cache");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "same (top, frame) sites share the cache"
+    );
     fetch_to_end(&a_in_c, &cache_url);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
     fetch_to_end(&tab_a, &cache_url);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+
+fn exit(t: &ResourceThreads) {
+    let (s, r) = generic_channel::oneshot().unwrap();
+    t.core_thread.send(CoreResourceMsg::Exit(s)).unwrap();
+    r.recv().unwrap();
+}
+
+fn files(directory: &std::path::Path) -> Vec<String> {
+    let entries = std::fs::read_dir(directory).into_iter().flatten();
+    entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// Clearing after a restart also clears what no page has loaded yet.
+#[test]
+fn clearing_after_a_restart_covers_partitions_on_disk() {
+    let dir = TempDir::new().unwrap();
+    let url_a = ServoUrl::parse("http://a.test/").unwrap();
+    let url_b = ServoUrl::parse("http://b.test/").unwrap();
+    let year = "; max-age=30000000";
+    let scope = |base: &ResourceThreads, top: &str, site: &str| {
+        let scope = ScriptEventLoopId::new();
+        base.grant_partition(scope, host(top), host(site));
+        base.scoped_to(scope)
+    };
+    let store = || {
+        let base = start(&dir);
+        set(
+            &scope(&base, "a.test", "a.test"),
+            &url_a,
+            &format!("k=a{year}"),
+        );
+        set(
+            &scope(&base, "b.test", "a.test"),
+            &url_a,
+            &format!("k=a_in_b{year}"),
+        );
+        set(
+            &scope(&base, "b.test", "b.test"),
+            &url_b,
+            &format!("k=b{year}"),
+        );
+        exit(&base);
+    };
+    let check = |clear: &dyn Fn(&ResourceThreads), left: [Option<&str>; 3]| {
+        let read = |base: &ResourceThreads| {
+            [("a.test", &url_a), ("b.test", &url_a), ("b.test", &url_b)].map(|(top, url)| {
+                let site = url.host_str().unwrap();
+                get(&scope(base, top, site), url).unwrap()
+            })
+        };
+        let left = left.map(|cookie| cookie.map(str::to_owned));
+        store();
+        let base = start(&dir);
+        clear(&base);
+        // Not only in this session: the next one must not find them either, even if this one
+        // crashes.
+        assert_eq!(read(&start(&dir)), left);
+        assert_eq!(read(&base), left);
+        exit(&base);
+        assert_eq!(read(&start(&dir)), left);
+    };
+
+    check(&|_| {}, [Some("k=a"), Some("k=a_in_b"), Some("k=b")]);
+    check(
+        &|base| {
+            assert_eq!(base.cookies().len(), 2);
+            base.clear_cookies_for_sites(&["a.test"]);
+        },
+        [None, None, Some("k=b")],
+    );
+    check(&|base| base.clear_cookies(), [None, None, None]);
+
+    // Likewise the disk cache.
+    let partitions = dir.path().join("partitions");
+    assert_eq!(files(&partitions).len(), 3);
+    let base = start(&dir);
+    base.clear_cache();
+    assert_eq!(files(&partitions), Vec::<String>::new());
+}
+
+/// The HSTS list and HTTP logins of a partition outlive a restart, and stay in the partition.
+#[test]
+fn partitions_keep_hsts_and_logins() {
+    let dir = TempDir::new().unwrap();
+    let base = start(&dir);
+    let grant = |base: &ResourceThreads, site: &str| {
+        let scope = ScriptEventLoopId::new();
+        base.grant_event_loop(scope, host(site));
+        base.scoped_to(scope)
+    };
+    let (hits, seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (counter, authorized) = (hits.clone(), seen.clone());
+    let (_server, url) = make_server(move |request, response| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        if request.headers().contains_key(header::AUTHORIZATION) {
+            authorized.fetch_add(1, Ordering::SeqCst);
+        }
+        *response.body_mut() = make_body(b"page".to_vec());
+    });
+    // Use the partition, so that it is there, and end the session.
+    fetch_to_end(&grant(&base, "a.test"), &url);
+    exit(&base);
+    assert_eq!(
+        (hits.load(Ordering::SeqCst), seen.load(Ordering::SeqCst)),
+        (1, 0)
+    );
+
+    // What a login leaves behind.
+    let file = "auth_cache_site_a.test.json";
+    assert!(files(dir.path()).contains(&file.to_owned()));
+    assert!(files(dir.path()).contains(&"hsts_list_site_a.test.json".to_owned()));
+    let login = format!(
+        r#"{{"version":1,"entries":{{"{}":{{"user_name":"user","password":"secret"}}}}}}"#,
+        url.origin().ascii_serialization()
+    );
+    std::fs::write(dir.path().join(file), login).unwrap();
+    let base = start(&dir);
+    fetch_to_end(&grant(&base, "a.test"), &url);
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "login forgotten");
+    fetch_to_end(&grant(&base, "b.test"), &url);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "login of another partition used"
+    );
+}
+
+/// A sandboxed document has network state of its own, which goes away with it.
+#[test]
+fn opaque_partitions_are_forgotten() {
+    let dir = TempDir::new().unwrap();
+    let base = start(&dir);
+    let threads = || std::fs::read_dir("/proc/self/task").map(Iterator::count);
+    let before = threads();
+    let scopes: Vec<_> = (0..200)
+        .map(|_| {
+            let scope = ScriptEventLoopId::new();
+            base.grant_partition(scope, None, None);
+            base.scoped_to(scope)
+        })
+        .collect();
+    let url = ServoUrl::parse("http://a.test/").unwrap();
+    assert!(scopes.iter().all(|scope| get(scope, &url).is_none()));
+    if let (Ok(before), Ok(after)) = (before, threads()) {
+        assert!(after < before + 100, "{before} threads, then {after}");
+    }
+    // A scope whose senders are gone is unknown, also if somebody finds out its id.
+    let scope = ScriptEventLoopId::new();
+    base.grant_event_loop(scope, host("a.test"));
+    let first = base.scoped_to(scope);
+    let copy = first.clone();
+    drop(first);
+    assert_eq!(get(&copy, &url), Some(None));
+    drop(copy);
+    assert_eq!(get(&base.scoped_to(scope), &url), None);
 }

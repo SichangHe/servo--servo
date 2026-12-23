@@ -4,6 +4,7 @@
 
 use std::cmp::{max, min};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use embedder_traits::{EmbedderControlId, EmbedderControlResponse, FilePickerRequest};
 use malloc_size_of_derive::MallocSizeOf;
@@ -11,6 +12,7 @@ use num_traits::ToPrimitive;
 use profile_traits::generic_callback::GenericCallback;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericSender;
+use servo_config::pref;
 use servo_url::ImmutableOrigin;
 use uuid::Uuid;
 
@@ -116,6 +118,22 @@ impl RelativePos {
         let end = usize::min(orig_range.end + 1, size);
         Range { start, end }
     }
+}
+
+static ACCEPT_PATHS_FROM_SCRIPTS: AtomicBool = AtomicBool::new(false);
+
+/// Called in the process of the resource thread when somebody controls the browser with
+/// WebDriver.
+pub fn accept_paths_from_scripts() {
+    ACCEPT_PATHS_FROM_SCRIPTS.store(true, Ordering::Relaxed);
+}
+
+/// Whether a script event loop may read files that it names itself, i.e.
+/// [`FilePickerRequest::accept_current_paths_for_testing`]. Only for tests: usually, the user
+/// chooses them.
+pub fn may_accept_paths_from_scripts() -> bool {
+    ACCEPT_PATHS_FROM_SCRIPTS.load(Ordering::Relaxed) ||
+        pref!(dom_testing_html_input_element_select_files_enabled)
 }
 
 #[derive(Debug, Deserialize, Serialize)]

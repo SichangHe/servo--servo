@@ -28,6 +28,7 @@ use servo_config::opts::{self, Opts};
 use servo_config::prefs::{self, Preferences};
 use servo_constellation_traits::ServiceWorkerManagerFactory;
 use servo_url::Host;
+use storage_traits::StorageScope;
 
 use crate::Constellation;
 
@@ -82,7 +83,12 @@ impl EventLoop {
         } else {
             &constellation.public_storage_threads
         }
-        .scoped_to(event_loop_id);
+        // Nothing that belongs to no pipeline has storage.
+        .scoped_to(StorageScope {
+            event_loop: event_loop_id,
+            top_site: None,
+            site: None,
+        });
 
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
@@ -97,7 +103,7 @@ impl EventLoop {
             resource_threads,
             storage_threads,
             time_profiler_sender: constellation.time_profiler_chan.clone(),
-            memory_profiler_sender: constellation.mem_profiler_chan.clone(),
+            memory_profiler_sender: constellation.mem_profiler_chan.scoped_to(event_loop_id),
             constellation_to_script_sender: script_chan,
             constellation_to_script_receiver: script_port,
             pipeline_namespace_id,

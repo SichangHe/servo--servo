@@ -4,17 +4,25 @@
 
 use std::collections::HashMap;
 
+use isolation_core::PartitionKey;
 use log::warn;
 use rustc_hash::FxHashMap;
 use servo_base::generic_channel::GenericCallback;
-use servo_base::id::BroadcastChannelRouterId;
+use servo_base::id::{BroadcastChannelRouterId, PipelineId};
 use servo_constellation_traits::BroadcastChannelMsg;
-use servo_url::ImmutableOrigin;
+use servo_url::{Host, ImmutableOrigin};
+
+/// Private browsing, and the partition of the document or worker. Like storage, broadcasts stay in
+/// one partition.
+pub(crate) type BroadcastPartition = (bool, PartitionKey<Host, PipelineId>);
 
 #[derive(Default)]
 pub(crate) struct BroadcastChannels {
     /// A map of broadcast routers to their Generic sender.
-    routers: FxHashMap<BroadcastChannelRouterId, GenericCallback<BroadcastChannelMsg>>,
+    routers: FxHashMap<
+        BroadcastChannelRouterId,
+        (GenericCallback<BroadcastChannelMsg>, BroadcastPartition),
+    >,
 
     /// A map of origin to a map of channel name to a list of relevant routers.
     channels: HashMap<ImmutableOrigin, HashMap<String, Vec<BroadcastChannelRouterId>>>,
@@ -27,8 +35,13 @@ impl BroadcastChannels {
         &mut self,
         router_id: BroadcastChannelRouterId,
         broadcast_callback: GenericCallback<BroadcastChannelMsg>,
+        partition: BroadcastPartition,
     ) {
-        if self.routers.insert(router_id, broadcast_callback).is_some() {
+        if self
+            .routers
+            .insert(router_id, (broadcast_callback, partition))
+            .is_some()
+        {
             warn!("Multiple attempts to add BroadcastChannel router.");
         }
     }
@@ -96,6 +109,9 @@ impl BroadcastChannels {
         router_id: BroadcastChannelRouterId,
         message: BroadcastChannelMsg,
     ) {
+        let Some((_, partition)) = self.routers.get(&router_id) else {
+            return warn!("Broadcast from an unknown router.");
+        };
         if let Some(channels) = self.channels.get(&message.origin) {
             let routers = match channels.get(&message.channel_name) {
                 Some(routers) => routers,
@@ -108,7 +124,10 @@ impl BroadcastChannels {
                     continue;
                 }
 
-                if let Some(broadcast_ipc_sender) = self.routers.get(router) {
+                if let Some((broadcast_ipc_sender, other)) = self.routers.get(router) {
+                    if other != partition {
+                        continue;
+                    }
                     if broadcast_ipc_sender.send(message.clone()).is_err() {
                         warn!("Failed to broadcast message to router: {:?}", router);
                     }

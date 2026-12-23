@@ -6,10 +6,10 @@ use malloc_size_of::malloc_size_of_is_0;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSender, SendResult};
 use servo_base::id::ScriptEventLoopId;
-use servo_url::ImmutableOrigin;
+use servo_url::{Host, ImmutableOrigin};
 
 use crate::cache_storage::CacheStorageThreadMessage;
-use crate::client_storage::{ClientStorageThreadHandle, ClientStorageThreadMessage};
+use crate::client_storage::ClientStorageThreadMessage;
 use crate::indexeddb::IndexedDBThreadMsg;
 use crate::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
 
@@ -17,6 +17,24 @@ pub mod cache_storage;
 pub mod client_storage;
 pub mod indexeddb;
 pub mod webstorage_thread;
+
+/// Whose sender a message to a storage thread came through: the scope of a document or worker,
+/// and the partition that the constellation gave it (`None`: opaque, no storage).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StorageScope {
+    pub event_loop: ScriptEventLoopId,
+    pub top_site: Option<Host>,
+    pub site: Option<Host>,
+}
+
+impl StorageScope {
+    /// `None` if this scope may not use the storage of an origin of site `claimed`. Otherwise the
+    /// top-level part of the key of that storage, see [`isolation_core::storage_key_part`].
+    pub fn key_part(&self, claimed: &Option<Host>) -> Option<Option<String>> {
+        isolation_core::storage_key_part(&self.top_site, &self.site, claimed)
+            .map(|top| top.map(|top| top.to_string()))
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StorageThreads {
@@ -41,28 +59,34 @@ impl StorageThreads {
         }
     }
 
-    /// Copy whose web storage sender is a fresh channel owned by `event_loop`.
-    /// A forwarder thread stamps every message with `event_loop`, so the storage thread
-    /// learns the sender from the channel, never from message contents.
-    /// The forwarder exits when every copy of the new sender is dropped.
-    pub fn scoped_to(&self, event_loop: ScriptEventLoopId) -> StorageThreads {
-        let (sender, receiver) =
-            generic_channel::channel::<WebStorageThreadMsg>().expect("Scoped web storage chan");
-        let web_storage_thread = self.web_storage_thread.clone();
-        std::thread::Builder::new()
-            .name(format!("WebStorageScope{event_loop:?}"))
-            .spawn(move || {
-                while let Ok(msg) = receiver.recv() {
-                    let stamped = WebStorageThreadMsg::FromScript(event_loop, Box::new(msg));
-                    if web_storage_thread.send(stamped).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("Thread spawning failed");
+    /// Copy whose senders all belong to `scope`, and stamp every message with it. So the storage
+    /// threads learn who sent a message, and which partition that is, from the sender, never from
+    /// the message. For web storage, the partition is in [`WebStorageThreadMsg::Grant`]s, which
+    /// also name webviews; they are forgotten when every copy of the new sender is dropped.
+    pub fn scoped_to(&self, scope: StorageScope) -> StorageThreads {
+        let event_loop = scope.event_loop;
+        let (client_scope, idb_scope, cache_scope) = (scope.clone(), scope.clone(), scope);
         StorageThreads {
-            web_storage_thread: sender,
-            ..self.clone()
+            client_storage_thread: self.client_storage_thread.stamped(
+                move |msg| {
+                    ClientStorageThreadMessage::FromScript(client_scope.clone(), Box::new(msg))
+                },
+                None,
+            ),
+            idb_thread: self.idb_thread.stamped(
+                move |msg| IndexedDBThreadMsg::FromScript(idb_scope.clone(), Box::new(msg)),
+                None,
+            ),
+            web_storage_thread: self.web_storage_thread.stamped(
+                move |msg| WebStorageThreadMsg::FromScript(event_loop, Box::new(msg)),
+                Some(WebStorageThreadMsg::ScopeClosed(event_loop)),
+            ),
+            cache_storage_thread: self.cache_storage_thread.stamped(
+                move |msg| {
+                    CacheStorageThreadMessage::FromScript(cache_scope.clone(), Box::new(msg))
+                },
+                None,
+            ),
         }
     }
 
@@ -96,10 +120,6 @@ impl StorageThreads {
     ) -> SendResult {
         self.client_storage_thread
             .send(ClientStorageThreadMessage::Estimate { origin, sender })
-    }
-
-    pub fn client_storage_handle(&self) -> ClientStorageThreadHandle {
-        self.client_storage_thread.clone().into()
     }
 
     // TODO: Consider changing to `webstorage_sites`

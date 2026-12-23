@@ -9,11 +9,13 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_url::ImmutableOrigin;
 
-use crate::client_storage::StorageProxyMap;
+use crate::StorageScope;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum CacheStorageError<T> {
     Internal(T),
+    /// No storage bottle map.
+    ClientStorage(String),
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -59,14 +61,12 @@ pub enum CacheStorageThreadMessage {
     HasCache {
         cache_name: String,
         callback: GenericCallback<CacheStorageThreadResponse>,
-        proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-open>
     OpenCache {
         cache_name: String,
         callback: GenericCallback<CacheStorageThreadResponse>,
-        proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
@@ -78,7 +78,6 @@ pub enum CacheStorageThreadMessage {
     DeleteCache {
         cache_name: String,
         callback: GenericCallback<CacheStorageThreadResponse>,
-        proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
@@ -87,6 +86,8 @@ pub enum CacheStorageThreadMessage {
         callback: GenericCallback<CacheStorageThreadResponse>,
     },
     Exit(GenericSender<()>),
+    /// A message from a document or worker, stamped by its sender.
+    FromScript(StorageScope, Box<CacheStorageThreadMessage>),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

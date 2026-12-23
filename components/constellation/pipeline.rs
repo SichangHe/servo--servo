@@ -17,12 +17,13 @@ use script_traits::{
 use servo_base::generic_channel::SendError;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
 use servo_constellation_traits::{
-    LoadData, NavigationKey, ServiceWorkerManagerFactory, TargetSnapshotParams,
+    NavigationKey, ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
 use servo_url::{Host, ServoUrl};
 
 use crate::Constellation;
 use crate::event_loop::EventLoop;
+use crate::known_load::KnownLoad;
 
 /// A `Pipeline` is the constellation's view of a `Window`. Each pipeline has an event loop
 /// (executed by a script thread). A script thread may be responsible for many pipelines.
@@ -66,7 +67,7 @@ pub struct Pipeline {
     pub children: Vec<BrowsingContextId>,
 
     /// The Load Data used to create this pipeline.
-    pub load_data: LoadData,
+    pub load_data: KnownLoad,
 
     /// The active history state for this pipeline.
     pub history_state_id: Option<HistoryStateId>,
@@ -113,13 +114,13 @@ impl Pipeline {
         event_loop: Rc<EventLoop>,
         constellation: &Constellation<STF, SWF>,
         webview_hidden: bool,
+        load_data: KnownLoad,
         document_site: DocumentSite<Host>,
     ) -> Result<Self, SendError> {
         let id = new_pipeline_info.new_pipeline_id;
         let browsing_context_id = new_pipeline_info.browsing_context_id;
         let webview_id = new_pipeline_info.webview_state.id;
         let opener = new_pipeline_info.opener;
-        let load_data = new_pipeline_info.load_data.clone();
         let navigation = PipelineNavigation {
             key: new_pipeline_info.navigation_key,
             url_list: match &new_pipeline_info.continued_navigation {
@@ -162,7 +163,7 @@ impl Pipeline {
         event_loop: Rc<EventLoop>,
         paint_proxy: PaintProxy,
         webview_hidden: bool,
-        load_data: LoadData,
+        load_data: KnownLoad,
         document_site: DocumentSite<Host>,
     ) -> Self {
         let pipeline = Self {

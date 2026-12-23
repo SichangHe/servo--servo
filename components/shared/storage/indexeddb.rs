@@ -15,7 +15,7 @@ use servo_base::generic_channel::GenericSender;
 use servo_url::origin::ImmutableOrigin;
 use uuid::Uuid;
 
-use crate::client_storage::StorageProxyMap;
+use crate::StorageScope;
 
 // TODO Box<dyn Error> is not serializable, fix needs to be found
 pub type DbError = String;
@@ -599,8 +599,6 @@ pub enum SyncOperation {
         Option<u64>,
         // The id of the request.
         Uuid,
-        // The Storage proxy map.
-        StorageProxyMap,
     ),
 
     /// Deletes the database
@@ -609,8 +607,6 @@ pub enum SyncOperation {
         ImmutableOrigin,
         // Database name.
         String,
-        // The Storage proxy map.
-        StorageProxyMap,
         Uuid,
     ),
 
@@ -625,7 +621,6 @@ pub enum SyncOperation {
     AbortPendingUpgrades {
         pending_upgrades: HashMap<String, HashSet<Uuid>>,
         origin: ImmutableOrigin,
-        proxy_map: StorageProxyMap,
     },
 
     NotifyEndOfVersionChange {
@@ -666,6 +661,13 @@ pub enum IndexedDBThreadMsg {
 
     /// Measure memory used by this thread and send the report over the provided channel.
     CollectMemoryReport(ReportsChan),
+
+    /// A message from a document or worker, stamped by its sender.
+    FromScript(StorageScope, Box<IndexedDBThreadMsg>),
+
+    /// From this thread's own workers: a message about the databases of one partition, see
+    /// [`StorageScope::key_part`].
+    InPartition(Option<String>, Box<IndexedDBThreadMsg>),
 }
 
 #[cfg(test)]

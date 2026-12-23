@@ -9,12 +9,13 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::thread;
 
-use log::debug;
+use log::{debug, warn};
 use profile_traits::mem::{
     MemoryReport, MemoryReportResult, ProfilerChan, ProfilerMsg, Report, Reporter, ReporterRequest,
     ReportsChan,
 };
 use servo_base::generic_channel::{self, GenericCallback, GenericReceiver};
+use servo_base::id::ScriptEventLoopId;
 
 use crate::system_reporter;
 
@@ -24,8 +25,8 @@ pub struct Profiler {
     /// The port through which messages are received.
     pub port: GenericReceiver<ProfilerMsg>,
 
-    /// Registered memory reporters.
-    reporters: HashMap<String, Reporter>,
+    /// Registered memory reporters, by name and by the script event loop they belong to, if any.
+    reporters: HashMap<(Option<ScriptEventLoopId>, String), Reporter>,
 }
 
 impl Profiler {
@@ -86,7 +87,7 @@ impl Profiler {
                 debug!("Registering memory reporter: {}", name);
                 // Panic if it has already been registered.
                 let name_clone = name.clone();
-                match self.reporters.insert(name, reporter) {
+                match self.reporters.insert((None, name), reporter) {
                     None => true,
                     Some(_) => panic!("RegisterReporter: '{}' name is already in use", name_clone),
                 }
@@ -95,7 +96,7 @@ impl Profiler {
             ProfilerMsg::UnregisterReporter(name) => {
                 debug!("Unregistering memory reporter: {}", name);
                 // Panic if it hasn't previously been registered.
-                match self.reporters.remove(&name) {
+                match self.reporters.remove(&(None, name.clone())) {
                     Some(_) => true,
                     None => panic!("UnregisterReporter: '{}' name is unknown", name),
                 }
@@ -127,6 +128,29 @@ impl Profiler {
                         },
                     }
                 }
+                true
+            },
+            ProfilerMsg::FromScript(event_loop, msg) => {
+                // Nothing that a script sends may cause a panic.
+                match *msg {
+                    ProfilerMsg::RegisterReporter(name, reporter) => {
+                        self.reporters.insert((Some(event_loop), name), reporter);
+                    },
+                    ProfilerMsg::UnregisterReporter(name) => {
+                        self.reporters.remove(&(Some(event_loop), name));
+                    },
+                    ProfilerMsg::Report(..) |
+                    ProfilerMsg::FromScript(..) |
+                    ProfilerMsg::ScopeClosed(..) |
+                    ProfilerMsg::Exit => {
+                        warn!("Refusing a memory profiler message from {event_loop:?}");
+                    },
+                }
+                true
+            },
+            ProfilerMsg::ScopeClosed(event_loop) => {
+                self.reporters
+                    .retain(|(owner, _), _| *owner != Some(event_loop));
                 true
             },
             ProfilerMsg::Exit => false,

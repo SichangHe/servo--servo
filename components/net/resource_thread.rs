@@ -327,7 +327,9 @@ impl ResourceChannelManager {
                                 .filemanager
                                 .get_token_for_file(&refresh_request.blob_id, true)
                             else {
-                                unreachable!();
+                                // Script threads can send here, too.
+                                log::error!("Token refresh for unknown blob");
+                                continue;
                             };
                             let _ = refresh_request.new_token_sender.send(refreshed_token);
                         } else if id == reporter_id {
@@ -352,14 +354,9 @@ impl ResourceChannelManager {
                             // through; the partition from the constellation's grant.
                             let (msg, state) = match msg {
                                 CoreResourceMsg::FromScript(event_loop, inner) => {
-                                    match group.route(event_loop, &inner) {
-                                        Some(state) => (*inner, state),
-                                        None => {
-                                            log::warn!(
-                                                "Dropped net message from event loop {event_loop:?}"
-                                            );
-                                            continue;
-                                        },
+                                    match group.admit(event_loop, *inner) {
+                                        Some(admitted) => admitted,
+                                        None => continue,
                                     }
                                 },
                                 msg => match group.trusted(msg) {
@@ -772,6 +769,7 @@ impl ResourceChannelManager {
             // Ignore these messages as they are only sent on very specific channels.
             CoreResourceMsg::CollectMemoryReport(_) |
             CoreResourceMsg::GrantEventLoop { .. } |
+            CoreResourceMsg::ScopeClosed(..) |
             CoreResourceMsg::FromScript(..) |
             CoreResourceMsg::RevokeTokenForFile(..) |
             CoreResourceMsg::RefreshTokenForFile(..) => {},

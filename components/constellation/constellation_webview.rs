@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
 use euclid::Size2D;
@@ -78,6 +79,9 @@ pub(crate) struct ConstellationWebView {
     /// it is `None` otherwise.
     pub user_content_manager_id: Option<UserContentManagerId>,
 
+    /// <https://html.spec.whatwg.org/multipage/#popup-sandboxing-flag-set>
+    pub popup_sandboxing_flags: SandboxingFlagSet,
+
     /// The [`Theme`] that this [`ConstellationWebView`] uses. This is communicated to all
     /// `ScriptThread`s so that they know how to render the contents of a particular `WebView.
     theme: Theme,
@@ -125,6 +129,7 @@ impl ConstellationWebView {
             session_history_traversal_request_queue: Default::default(),
             ongoing_history_traversal_request: None,
             pending_viewport_details: Default::default(),
+            popup_sandboxing_flags: SandboxingFlagSet::empty(),
             theme: Theme::Light,
             hidden: false,
             has_system_focus: true,

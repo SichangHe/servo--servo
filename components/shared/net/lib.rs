@@ -621,27 +621,16 @@ impl ResourceThreads {
         ResourceThreads { core_thread }
     }
 
-    /// Copy whose core sender is a fresh channel owned by `event_loop`. A forwarder thread
-    /// stamps every message with `event_loop`; the resource thread then treats the message
-    /// as coming from an untrusted script and routes it to that loop's partition.
-    /// The forwarder exits when every copy of the new sender is dropped.
+    /// Copy whose core sender belongs to `event_loop`, and stamps every message with it; the
+    /// resource thread then treats the message as coming from an untrusted script and routes it
+    /// to that loop's partition. When every copy of the new sender is dropped, the resource
+    /// thread forgets what `event_loop` was granted, so make only one per grant.
     pub fn scoped_to(&self, event_loop: ScriptEventLoopId) -> ResourceThreads {
-        let (sender, receiver) =
-            generic_channel::channel::<CoreResourceMsg>().expect("Scoped resource chan");
-        let core_thread = self.core_thread.clone();
-        std::thread::Builder::new()
-            .name(format!("ResourceScope{event_loop:?}"))
-            .spawn(move || {
-                while let Ok(msg) = receiver.recv() {
-                    let stamped = CoreResourceMsg::FromScript(event_loop, Box::new(msg));
-                    if core_thread.send(stamped).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("Thread spawning failed");
         ResourceThreads {
-            core_thread: sender,
+            core_thread: self.core_thread.stamped(
+                move |msg| CoreResourceMsg::FromScript(event_loop, Box::new(msg)),
+                Some(CoreResourceMsg::ScopeClosed(event_loop)),
+            ),
         }
     }
 
@@ -659,10 +648,25 @@ impl ResourceThreads {
         top_site: Option<Host>,
         site: Option<Host>,
     ) {
+        self.grant_document(event_loop, top_site, site, None, false);
+    }
+
+    /// Constellation only: the same for the scope of the document that is requested from
+    /// `document`. If `reads_files`, it may read local files.
+    pub fn grant_document(
+        &self,
+        event_loop: ScriptEventLoopId,
+        top_site: Option<Host>,
+        site: Option<Host>,
+        document: Option<ServoUrl>,
+        reads_files: bool,
+    ) {
         let _ = self.core_thread.send(CoreResourceMsg::GrantEventLoop {
             event_loop,
             top_site,
             site,
+            document,
+            reads_files,
         });
     }
 
@@ -961,10 +965,18 @@ pub enum CoreResourceMsg {
         event_loop: ScriptEventLoopId,
         top_site: Option<Host>,
         site: Option<Host>,
+        /// The URL of the document that the scope belongs to. The scope may request it, also if
+        /// the document is sandboxed or a local file.
+        document: Option<ServoUrl>,
+        /// Whether the document is a local file, and may read others.
+        reads_files: bool,
     },
-    /// Added by the per-event-loop forwarder (see [`ResourceThreads::scoped_to`]); the
+    /// Added by the sender of the event loop (see [`ResourceThreads::scoped_to`]); the
     /// event loop identity comes from the channel, never from the message.
     FromScript(ScriptEventLoopId, Box<CoreResourceMsg>),
+    /// Trusted: the last sender of this event loop is gone. Its grant is forgotten, with the
+    /// partition if that was its own.
+    ScopeClosed(ScriptEventLoopId),
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]

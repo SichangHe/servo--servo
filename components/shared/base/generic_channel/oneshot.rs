@@ -27,6 +27,7 @@ impl<T: Serialize> GenericOneshotSender<T> {
             GenericSenderVariants::Crossbeam(ref sender) => {
                 sender.send(Ok(msg)).map_err(|_| SendError::Disconnected)
             },
+            GenericSenderVariants::Stamped(ref send) => send(msg),
         }
     }
 

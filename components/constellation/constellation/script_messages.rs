@@ -13,9 +13,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::{JavaScriptEvaluationId, WakeLockType};
-use isolation_core::{Claim, MessageClass, PortHolders, ScriptSenders, SourceFacts};
+use isolation_core::{
+    Claim, LoadContent, LoadTarget, MessageClass, PortHolders, ScriptSenders, SourceFacts,
+};
 use layout_api::ScriptThreadFactory;
 use log::{error, warn};
 use net_traits::pub_domains::{Site, origin_registered_domain_name, registered_domain_name};
@@ -28,14 +31,16 @@ use servo_base::id::{
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData, JobError, JobResult, LoadData,
-    LoadOrigin, MessagePortImpl, PortMessageTask, ScriptToConstellationMessage,
-    ScriptToConstellationSender, ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult,
-    ServiceWorkerManagerFactory, SharedWorkerClientMessage, StructuredSerializedData,
+    HistoryTraversalSource, IFrameLoad, IFrameLoadInfo, IFrameLoadInfoWithData, JobError,
+    JobResult, LoadData, LoadOrigin, MessagePortImpl, NavigationKey, PortMessageTask,
+    ScriptToConstellationMessage, ScriptToConstellationSender, ServiceWorkerAlgorithm,
+    ServiceWorkerAlgorithmResult, ServiceWorkerManagerFactory, SharedWorkerClientMessage,
+    StructuredSerializedData, TargetSnapshotParams,
 };
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 
 use super::Constellation;
+use crate::known_load::{Author, KnownLoad, content_of_script_load};
 
 /// A message and the sender whose channel it arrived on; `None` when that channel closed.
 pub(super) type StampedScriptMessage = (
@@ -51,28 +56,12 @@ type ScriptClaim = Claim<ScriptEventLoopId, PipelineId, PipelineNamespaceId, Hos
 /// Enough for the navigations of one iframe that can be under way at a time.
 const MAX_RELAYED_NAVIGATIONS: usize = 8;
 
-/// An iframe navigation that the constellation passed on to the parent's event loop, which then
-/// asks for it in the initiator's name.
-#[derive(PartialEq)]
+/// A navigation of an iframe by the document in it. The event loop of the parent, which may be
+/// of another site, is only told the key.
 pub(super) struct RelayedNavigation {
-    url: ServoUrl,
-    creator: Option<PipelineId>,
-    origin: Option<ImmutableOrigin>,
-    referrer: Option<ServoUrl>,
-}
-
-impl RelayedNavigation {
-    fn new(load_data: &LoadData) -> Self {
-        Self {
-            url: load_data.url.clone(),
-            creator: load_data.creator_pipeline_id,
-            origin: match &load_data.load_origin {
-                LoadOrigin::Script(origin) => Some(origin.immutable().clone()),
-                LoadOrigin::Constellation | LoadOrigin::WebDriver => None,
-            },
-            referrer: referrer_url(&load_data.referrer).cloned(),
-        }
-    }
+    key: NavigationKey,
+    pub(super) load_data: KnownLoad,
+    pub(super) target_snapshot_params: TargetSnapshotParams,
 }
 
 /// What the constellation knows about the senders and about the ids that only they may use.
@@ -122,6 +111,19 @@ impl Drop for ChannelEnd {
     fn drop(&mut self) {
         let _ = self.constellation.send((self.id, None));
     }
+}
+
+/// All flags that a document was sandboxed with when it was loaded.
+fn sandboxing_flags(load_data: &KnownLoad) -> SandboxingFlagSet {
+    let snapshot = load_data.target_snapshot_params.sandboxing_flags;
+    load_data.creation_sandboxing_flag_set.union(snapshot)
+}
+
+/// Whether a document may read local files.
+pub(super) fn reads_files(load_data: &KnownLoad) -> bool {
+    let is_sandboxed = sandboxing_flags(load_data)
+        .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+    load_data.reads_files() && !is_sandboxed
 }
 
 fn referrer_url(referrer: &Referrer) -> Option<&ServoUrl> {
@@ -326,18 +328,154 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         Some(home.context.0)
     }
 
-    /// An iframe navigation is about to be passed to the event loop of the parent document.
-    pub(super) fn note_relayed_navigation(
+    /// Keep a navigation of an iframe until the event loop of the parent document sends back
+    /// the key.
+    pub(super) fn add_relayed_navigation(
         &mut self,
         browsing_context_id: BrowsingContextId,
-        load_data: &LoadData,
-    ) {
+        load_data: KnownLoad,
+        target_snapshot_params: TargetSnapshotParams,
+    ) -> NavigationKey {
         let relayed = &mut self.script_messages.relayed_navigations;
         let relayed = relayed.entry(browsing_context_id).or_default();
         if relayed.len() == MAX_RELAYED_NAVIGATIONS {
             relayed.pop_front();
         }
-        relayed.push_back(RelayedNavigation::new(load_data));
+        let key = NavigationKey::new();
+        relayed.push_back(RelayedNavigation {
+            key,
+            load_data,
+            target_snapshot_params,
+        });
+        key
+    }
+
+    pub(super) fn take_relayed_navigation(
+        &mut self,
+        browsing_context_id: BrowsingContextId,
+        key: NavigationKey,
+    ) -> Option<RelayedNavigation> {
+        let relayed = &mut self.script_messages.relayed_navigations;
+        let relayed = relayed.get_mut(&browsing_context_id)?;
+        let index = relayed
+            .iter()
+            .position(|navigation| navigation.key == key)?;
+        relayed.remove(index)
+    }
+
+    /// The origin of the document of a pipeline; `None` is opaque. Of the URL that its event
+    /// loop claims, this can only be wrong within the site that the pipeline was granted.
+    pub(super) fn pipeline_origin(&self, pipeline_id: PipelineId) -> Option<ImmutableOrigin> {
+        let site = self.pipeline_partition(pipeline_id)?.site?;
+        let pipeline = self.pipelines.get(&pipeline_id)?;
+        let origin = match pipeline.url.scheme() {
+            "about" => pipeline.load_data.author()?.origin.clone()?,
+            _ => pipeline.url.origin(),
+        };
+        (origin_registered_domain_name(&origin) == Some(site)).then_some(origin)
+    }
+
+    /// Whether the document of a pipeline is a local file, or was written by one.
+    pub(super) fn pipeline_reads_files(&self, pipeline_id: PipelineId) -> bool {
+        self.pipelines
+            .get(&pipeline_id)
+            .is_some_and(|pipeline| reads_files(&pipeline.load_data))
+    }
+
+    fn author(&self, pipeline_id: PipelineId) -> Option<(Author, ServoUrl)> {
+        let author = Author {
+            pipeline_id: Some(pipeline_id),
+            site: self
+                .pipeline_partition(pipeline_id)
+                .and_then(|partition| partition.site),
+            origin: self.pipeline_origin(pipeline_id),
+            reads_files: self.pipeline_reads_files(pipeline_id),
+        };
+        Some((author, self.pipelines.get(&pipeline_id)?.url.clone()))
+    }
+
+    /// What the document of `source` replaces itself with. `load_data` was admitted.
+    pub(super) fn known_load_from_document(
+        &self,
+        source: PipelineId,
+        load_data: LoadData,
+    ) -> Option<KnownLoad> {
+        if self.reloads_srcdoc(source, &load_data) {
+            let mut known = self.refresh_load_data(source)?;
+            known.reload_navigation = load_data.reload_navigation;
+            return Some(known);
+        }
+        self.known_load(source, Some(source), LoadTarget::Itself, load_data)
+    }
+
+    /// What the document of `parent` loads in an iframe, instead of `old_pipeline_id`.
+    /// `load_data` was admitted.
+    pub(super) fn known_load_for_child(
+        &self,
+        parent: PipelineId,
+        old_pipeline_id: Option<PipelineId>,
+        load_data: LoadData,
+    ) -> Option<KnownLoad> {
+        self.known_load(parent, old_pipeline_id, LoadTarget::Child, load_data)
+    }
+
+    /// The initial about:blank of an iframe or popup of the document of `author`.
+    pub(super) fn known_blank_load(
+        &self,
+        author: PipelineId,
+        mut load_data: LoadData,
+    ) -> Option<KnownLoad> {
+        let content = content_of_script_load(&load_data, LoadTarget::Child, false)?;
+        load_data.creator_pipeline_id = Some(author);
+        matches!(content, LoadContent::Creator)
+            .then(|| self.known_load(author, None, LoadTarget::Child, load_data))?
+    }
+
+    fn known_load(
+        &self,
+        source: PipelineId,
+        replaced: Option<PipelineId>,
+        target: LoadTarget,
+        load_data: LoadData,
+    ) -> Option<KnownLoad> {
+        let reads_files = self.pipeline_reads_files(source);
+        let content = content_of_script_load(&load_data, target, reads_files)?;
+        let author = match content {
+            LoadContent::Requested | LoadContent::Blocked => None,
+            LoadContent::Creator => load_data.creator_pipeline_id,
+            LoadContent::Parent => Some(source),
+            LoadContent::Replaced => replaced,
+        };
+        let author = author.and_then(|author| self.author(author));
+        KnownLoad::from_script(load_data, content, author)
+    }
+
+    /// Whether the document of `source` wants to load itself again, and is an about:srcdoc one.
+    /// Only the parent may send the text of these, but the constellation has it.
+    fn reloads_srcdoc(&self, source: PipelineId, load_data: &LoadData) -> bool {
+        load_data.url.as_str() == "about:srcdoc" &&
+            self.pipelines.get(&source).is_some_and(|pipeline| {
+                pipeline.url.as_str() == "about:srcdoc" && pipeline.load_data.author().is_some()
+            })
+    }
+
+    /// Unless they may escape it, popups of a sandboxed document are sandboxed, too.
+    pub(super) fn sandboxing_flags_of_popup(
+        &self,
+        opener: PipelineId,
+        load_data: &LoadData,
+    ) -> SandboxingFlagSet {
+        let own_flags = load_data.creation_sandboxing_flag_set;
+        let opener_flags = self
+            .pipelines
+            .get(&opener)
+            .map(|opener| sandboxing_flags(&opener.load_data))
+            .filter(|flags| {
+                flags.contains(
+                    SandboxingFlagSet::SANDBOX_PROPOGATES_TO_AUXILIARY_BROWSING_CONTEXTS_FLAG,
+                )
+            });
+        own_flags.union(opener_flags.unwrap_or_else(SandboxingFlagSet::empty))
     }
 
     pub(super) fn forget_relayed_navigations(&mut self, browsing_context_id: BrowsingContextId) {
@@ -554,7 +692,35 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         Claim::Fact(self.script_messages.ports.may_send_to(sender, port, peer))
     }
 
-    fn load_data_claims(load_data: &LoadData, claims: &mut Vec<ScriptClaim>) {
+    /// Claims of a message about a document that `source` wants to load instead of `replaced`.
+    fn load_data_claims(
+        &self,
+        source: PipelineId,
+        replaced: Option<PipelineId>,
+        target: LoadTarget,
+        load_data: &LoadData,
+        claims: &mut Vec<ScriptClaim>,
+    ) {
+        let reads_files = self.pipeline_reads_files(source);
+        match content_of_script_load(load_data, target, reads_files) {
+            // The other fields are not used.
+            None if matches!(target, LoadTarget::Itself) &&
+                self.reloads_srcdoc(source, load_data) =>
+            {
+                return;
+            },
+            None => claims.push(Claim::Fact(false)),
+            Some(LoadContent::Replaced) => claims.push(match replaced {
+                Some(replaced) => Claim::Pipeline(replaced),
+                None => Claim::Fact(false),
+            }),
+            Some(
+                LoadContent::Requested |
+                LoadContent::Creator |
+                LoadContent::Parent |
+                LoadContent::Blocked,
+            ) => {},
+        }
         if let Some(creator) = load_data.creator_pipeline_id {
             claims.push(Claim::Pipeline(creator));
         }
@@ -590,14 +756,16 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 .and_then(|id| self.pipelines.get(&id))
                 .is_none_or(|old| old.browsing_context_id == browsing_context_id),
         ));
-        let relayed = RelayedNavigation::new(&load_info.load_data);
-        let was_relayed = self
-            .script_messages
-            .relayed_navigations
-            .get(&browsing_context_id)
-            .is_some_and(|navigations| navigations.contains(&relayed));
-        if !was_relayed {
-            Self::load_data_claims(&load_info.load_data, claims);
+        match &load_info.load {
+            IFrameLoad::Own(load_data) => self.load_data_claims(
+                parent_pipeline_id,
+                load_info.old_pipeline_id,
+                LoadTarget::Child,
+                load_data,
+                claims,
+            ),
+            // The handler looks the key up for this browsing context.
+            IFrameLoad::Relayed(_) => {},
         }
     }
 
@@ -792,7 +960,13 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 claims.push(self.reach_pipeline(*target));
             },
 
-            Message::LoadUrl(load_data, _, _) => Self::load_data_claims(load_data, &mut claims),
+            Message::LoadUrl(load_data, _, _) => self.load_data_claims(
+                source,
+                Some(source),
+                LoadTarget::Itself,
+                load_data,
+                &mut claims,
+            ),
             Message::ScriptLoadedURLInIFrame(load_info) => {
                 self.iframe_claims(load_info, &mut claims);
             },
@@ -806,7 +980,13 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             },
             Message::CreateAuxiliaryWebView(request) => {
                 claims.push(Claim::Pipeline(request.opener_pipeline_id));
-                Self::load_data_claims(&request.load_data, &mut claims);
+                self.load_data_claims(
+                    request.opener_pipeline_id,
+                    None,
+                    LoadTarget::Child,
+                    &request.load_data,
+                    &mut claims,
+                );
             },
             Message::RemoveIFrame(child, _) => claims.push(self.owns_child(*child)),
             Message::IFrameSizes(sizes) => {
@@ -956,15 +1136,6 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             },
             Message::FinishJavaScriptEvaluation(id, _) => {
                 state.evaluations.remove(id);
-            },
-            Message::ScriptLoadedURLInIFrame(load_info) => {
-                let child = load_info.info.browsing_context_id;
-                if let Some(relayed) = state.relayed_navigations.get_mut(&child) {
-                    let used = RelayedNavigation::new(&load_info.load_data);
-                    if let Some(index) = relayed.iter().position(|navigation| *navigation == used) {
-                        relayed.remove(index);
-                    }
-                }
             },
             _ => {},
         }

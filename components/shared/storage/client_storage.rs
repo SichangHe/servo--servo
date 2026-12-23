@@ -11,6 +11,8 @@ use servo_base::generic_channel::{
 };
 use servo_base::id::WebViewId;
 use servo_url::ImmutableOrigin;
+
+use crate::StorageScope;
 pub use vedro_types::{BucketMode, StorageIdentifier, StorageType};
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -30,11 +32,31 @@ impl ClientStorageThreadHandle {
         storage_identifier: StorageIdentifier,
         origin: ImmutableOrigin,
     ) -> GenericReceiver<Result<StorageProxyMap, String>> {
+        self.obtain_a_partitioned_storage_bottle_map(
+            storage_type,
+            webview,
+            storage_identifier,
+            None,
+            origin,
+        )
+    }
+
+    /// The same for the storage of `origin` in the partition `top`, see
+    /// [`StorageScope::key_part`].
+    pub fn obtain_a_partitioned_storage_bottle_map(
+        &self,
+        storage_type: StorageType,
+        webview: Option<WebViewId>,
+        storage_identifier: StorageIdentifier,
+        top: Option<String>,
+        origin: ImmutableOrigin,
+    ) -> GenericReceiver<Result<StorageProxyMap, String>> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let message = ClientStorageThreadMessage::ObtainBottleMap {
             storage_type,
             webview,
             storage_identifier,
+            top,
             origin,
             sender,
         };
@@ -155,6 +177,8 @@ pub enum ClientStorageThreadMessage {
         storage_type: StorageType,
         webview: Option<WebViewId>,
         storage_identifier: StorageIdentifier,
+        /// Top-level part of the partition, see [`StorageScope::key_part`].
+        top: Option<String>,
         origin: ImmutableOrigin,
         sender: GenericSender<Result<StorageProxyMap, String>>,
     },
@@ -183,4 +207,8 @@ pub enum ClientStorageThreadMessage {
         sender: GenericCallback<Result<(u64, u64), String>>,
     },
     Exit(GenericSender<()>),
+    /// A message from a document or worker, stamped by its sender. A script may only ask about
+    /// the storage of its own origins; it gets no [`StorageProxyMap`], which is neither bound to
+    /// an origin nor to a partition.
+    FromScript(StorageScope, Box<ClientStorageThreadMessage>),
 }

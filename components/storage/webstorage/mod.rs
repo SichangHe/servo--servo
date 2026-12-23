@@ -279,6 +279,10 @@ impl WebStorageManager {
                     self.grants.grant(event_loop, webview, top_site, site);
                     continue;
                 },
+                WebStorageThreadMsg::ScopeClosed(event_loop) => {
+                    self.grants.forget(event_loop);
+                    continue;
+                },
                 WebStorageThreadMsg::FromScript(event_loop, msg) => {
                     if !self.script_may_send(event_loop, &msg) {
                         warn!("Dropping web storage request outside {event_loop:?}'s partition");
@@ -328,6 +332,7 @@ impl WebStorageManager {
             WebStorageThreadMsg::Exit(..) |
             WebStorageThreadMsg::CollectMemoryReport(..) |
             WebStorageThreadMsg::Grant { .. } |
+            WebStorageThreadMsg::ScopeClosed(..) |
             WebStorageThreadMsg::FromScript(..) => StorageRequest::Other,
         };
         self.grants.script_may_send(event_loop, &request)
@@ -336,7 +341,10 @@ impl WebStorageManager {
     /// Serve one trusted (or checked) message for the top-level key part `top`; returns
     /// `false` on `Exit`.
     fn handle(&mut self, msg: WebStorageThreadMsg, top: Option<String>) -> bool {
-        let key = |origin: ImmutableOrigin| StorageKey { top: top.clone(), origin };
+        let key = |origin: ImmutableOrigin| StorageKey {
+            top: top.clone(),
+            origin,
+        };
         match msg {
             WebStorageThreadMsg::Length(sender, storage_type, webview_id, url) => {
                 self.length(sender, storage_type, webview_id, key(url))
@@ -347,14 +355,7 @@ impl WebStorageManager {
             WebStorageThreadMsg::Keys(sender, storage_type, webview_id, url) => {
                 self.keys(sender, storage_type, webview_id, key(url))
             },
-            WebStorageThreadMsg::SetItem(
-                sender,
-                storage_type,
-                webview_id,
-                url,
-                name,
-                value,
-            ) => {
+            WebStorageThreadMsg::SetItem(sender, storage_type, webview_id, url, name, value) => {
                 self.set_item(sender, storage_type, webview_id, key(url), name, value);
             },
             WebStorageThreadMsg::GetItem(sender, storage_type, webview_id, url, name) => {
@@ -390,7 +391,9 @@ impl WebStorageManager {
                 let _ = sender.send(());
                 return false;
             },
-            WebStorageThreadMsg::Grant { .. } | WebStorageThreadMsg::FromScript(..) => {
+            WebStorageThreadMsg::Grant { .. } |
+            WebStorageThreadMsg::ScopeClosed(..) |
+            WebStorageThreadMsg::FromScript(..) => {
                 warn!("Unexpected nested web storage grant or script message");
             },
         }
@@ -444,9 +447,9 @@ impl WebStorageManager {
                 // directory deletes its partitions too.
                 Some(match &key.top {
                     None => origin_dir,
-                    Some(top) => origin_dir.join("partitions").join(
-                        Uuid::new_v5(NAMESPACE_SERVO_WEBSTORAGE, top.as_bytes()).to_string(),
-                    ),
+                    Some(top) => origin_dir
+                        .join("partitions")
+                        .join(Uuid::new_v5(NAMESPACE_SERVO_WEBSTORAGE, top.as_bytes()).to_string()),
                 })
             },
             None => None,
@@ -516,7 +519,10 @@ impl WebStorageManager {
                 // create a new origin descriptor. However, this currently
                 // needs to happen because get_environment always creates an
                 // environment, even for read only operations.
-                if self.local_storage_origins.ensure_origin_descriptor(&key.origin) {
+                if self
+                    .local_storage_origins
+                    .ensure_origin_descriptor(&key.origin)
+                {
                     self.save_local_storage_origins();
                 }
                 match self.get_environment(&key) {
@@ -546,7 +552,10 @@ impl WebStorageManager {
                 // create a new origin descriptor. However, this currently
                 // needs to happen because get_environment always creates an
                 // environment, even for read only operations.
-                if self.local_storage_origins.ensure_origin_descriptor(&key.origin) {
+                if self
+                    .local_storage_origins
+                    .ensure_origin_descriptor(&key.origin)
+                {
                     self.save_local_storage_origins();
                 }
                 match self.get_environment_mut(&key) {
@@ -579,7 +588,10 @@ impl WebStorageManager {
                 )
             },
             WebStorageType::Local => {
-                if self.local_storage_origins.ensure_origin_descriptor(&key.origin) {
+                if self
+                    .local_storage_origins
+                    .ensure_origin_descriptor(&key.origin)
+                {
                     self.save_local_storage_origins();
                 }
                 match self.get_environment_mut(&key) {

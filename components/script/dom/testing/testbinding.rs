@@ -58,6 +58,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::Node;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+use crate::dom::testing::attacks;
 use crate::dom::testing::forged_messages;
 use crate::dom::url::URL;
 use crate::event_loop::timers::OneshotTimerCallback;
@@ -190,6 +191,21 @@ impl TestBindingMethods<crate::DomTypeHolder> for TestBinding {
             &url.str(),
             source,
         );
+    }
+    fn Attack(
+        &self,
+        cx: &mut JSContext,
+        kind: DOMString,
+        url: DOMString,
+        argument: DOMString,
+    ) -> DOMString {
+        DOMString::from(attacks::run(
+            cx,
+            self.global().as_window(),
+            &kind.str(),
+            &url.str(),
+            &argument.str(),
+        ))
     }
     fn StringAttribute(&self) -> DOMString {
         DOMString::new()

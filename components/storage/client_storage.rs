@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::thread;
 
+use crate::partition::admit_client_storage;
 use log::warn;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::{BrowsingContextId, WebViewId};
@@ -74,15 +75,20 @@ fn storage_shed<E>(
     }
 }
 
-/// The origin used by the registry engine for "obtain a local storage shelf".
+/// The storage key used by the registry engine for "obtain a local storage shelf": the origin,
+/// and in a third-party context the top-level site. An origin never contains `^`.
 ///
 /// Storage is unavailable for opaque origins, see
 /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>.
-fn local_storage_origin(origin: &ImmutableOrigin) -> Result<String, String> {
+fn local_storage_key(top: Option<&str>, origin: &ImmutableOrigin) -> Result<String, String> {
     if !origin.is_tuple() {
         return Err("Storage is unavailable for opaque origins".to_owned());
     }
-    Ok(origin.ascii_serialization().into_owned())
+    let origin = origin.ascii_serialization();
+    Ok(match top {
+        Some(top) => format!("{origin}^{top}"),
+        None => origin.into_owned(),
+    })
 }
 
 impl<E> ClientStorageThread<E>
@@ -103,20 +109,39 @@ where
 
     pub fn start(&mut self) {
         while let Ok(message) = self.receiver.recv() {
+            // The top-level part of the partition, for a message from a script.
+            let (message, top) = match message {
+                ClientStorageThreadMessage::FromScript(scope, message) => {
+                    let Some(top) = admit_client_storage(&scope, &message) else {
+                        continue;
+                    };
+                    (*message, top)
+                },
+                message => (message, None),
+            };
+            let top = top.as_deref();
             match message {
                 ClientStorageThreadMessage::ObtainBottleMap {
                     storage_type,
                     storage_identifier,
                     webview,
+                    top,
                     origin,
                     sender,
                 } => {
+                    let storage_key = match local_storage_key(top.as_deref(), &origin) {
+                        Ok(storage_key) => storage_key,
+                        Err(error) => {
+                            let _ = sender.send(Err(error));
+                            continue;
+                        },
+                    };
                     let result = storage_shed(storage_type, webview)
                         .and_then(|shed| {
                             self.engine.obtain_a_storage_bottle_map(
                                 shed,
                                 storage_identifier,
-                                &origin.ascii_serialization(),
+                                &storage_key,
                             )
                         })
                         // <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>
@@ -147,7 +172,7 @@ where
                     let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
                 },
                 ClientStorageThreadMessage::Persisted { origin, sender } => {
-                    let result = local_storage_origin(&origin)
+                    let result = local_storage_key(top, &origin)
                         .and_then(|origin| self.engine.persisted(&origin));
                     let _ = sender.send(result);
                 },
@@ -156,18 +181,21 @@ where
                     permission_granted,
                     sender,
                 } => {
-                    let result = local_storage_origin(&origin)
+                    let result = local_storage_key(top, &origin)
                         .and_then(|origin| self.engine.persist(&origin, permission_granted));
                     let _ = sender.send(result);
                 },
                 ClientStorageThreadMessage::Estimate { origin, sender } => {
-                    let result = local_storage_origin(&origin)
+                    let result = local_storage_key(top, &origin)
                         .and_then(|origin| self.engine.estimate(&origin));
                     let _ = sender.send(result);
                 },
                 ClientStorageThreadMessage::Exit(sender) => {
                     let _ = sender.send(());
                     break;
+                },
+                ClientStorageThreadMessage::FromScript(..) => {
+                    warn!("Unexpected nested storage message");
                 },
             }
         }

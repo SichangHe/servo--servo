@@ -325,7 +325,7 @@ pub(crate) use self::stream::*;
 pub(crate) mod svg;
 pub(crate) use self::svg::*;
 #[cfg(feature = "testbinding")]
-mod testing;
+pub(crate) mod testing;
 #[cfg(feature = "testbinding")]
 pub(crate) use self::testing::*;
 pub(crate) mod timeranges;

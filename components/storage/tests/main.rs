@@ -4,5 +4,6 @@
 
 mod cache_storage;
 mod client_storage;
+mod partition;
 mod storage_thread;
 mod webstorage;

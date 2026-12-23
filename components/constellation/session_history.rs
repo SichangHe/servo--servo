@@ -8,10 +8,10 @@ use std::fmt;
 use embedder_traits::ViewportDetails;
 use log::debug;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId};
-use servo_constellation_traits::LoadData;
 use servo_url::ServoUrl;
 
 use crate::browsingcontext::NewBrowsingContextInfo;
+use crate::known_load::KnownLoad;
 
 /// Represents the joint session history
 /// <https://html.spec.whatwg.org/multipage/#joint-session-history>
@@ -137,9 +137,9 @@ pub struct SessionHistoryChange {
 pub enum NeedsToReload {
     /// Represents a pipeline that has not been discarded
     No(PipelineId),
-    /// Represents a pipeline that has been discarded and must be reloaded with the given `LoadData`
+    /// Represents a pipeline that has been discarded and must be reloaded with the given [`KnownLoad`]
     /// if ever traversed to.
-    Yes(PipelineId, LoadData),
+    Yes(PipelineId, KnownLoad),
 }
 
 impl fmt::Display for NeedsToReload {

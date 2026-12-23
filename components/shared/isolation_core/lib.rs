@@ -184,6 +184,51 @@ impl<L: Eq + Hash + Copy, W: Eq + Hash + Copy, S: PartialEq> StorageGrants<L, W,
         views.insert(webview);
         self.grants.insert(el, StorageGrant { top: new_top, site: new_site, webviews: views });
     }
+
+    /// The last sender of `el` is gone: no message of it can follow.
+    pub fn forget(&mut self, el: L)
+        requires lawful::<L, W, S>(), old(self).wf(),
+        ensures final(self).wf(), final(self).view() == old(self).view().remove(el),
+    {
+        self.grants.remove(&el);
+    }
+}
+
+/// Which storage of site `claimed` a scope with the partition (`top`, `site`) may use: `None` if
+/// none, else the top-level part of its key (see [`canon_top`]).
+pub open spec fn storage_key_part_spec<S>(top: Option<S>, site: Option<S>, claimed: Option<S>) -> Option<Option<S>> {
+    if top is Some && site is Some && claimed == site {
+        Some(canon_top(top.unwrap(), site.unwrap()))
+    } else {
+        None
+    }
+}
+
+/// For the storage threads whose messages carry the partition in their stamp (IndexedDB, Cache
+/// API, storage buckets).
+pub fn storage_key_part<'a, S: PartialEq>(top: &'a Option<S>, site: &Option<S>, claimed: &Option<S>)
+    -> (r: Option<Option<&'a S>>)
+    requires obeys_concrete_eq::<S>(),
+    ensures
+        (match r { None => None, Some(None) => Some(None), Some(Some(t)) => Some(Some(*t)) })
+            == storage_key_part_spec(*top, *site, *claimed),
+{
+    proof { reveal(obeys_concrete_eq); }
+    let (Some(top), Some(own)) = (top, site) else { return None };
+    if !same_site(claimed, site) { return None; }
+    if top.eq(own) { Some(None) } else { Some(Some(top)) }
+}
+
+/// Two scopes that get at storage under the same key, for claims `c1` and `c2`, have the same
+/// top-level site and the same site, and that is the site of the storage. So a scope reaches
+/// nothing that a scope with another partition can reach.
+pub proof fn lemma_storage_key_parts_separate<S>(
+    t1: Option<S>, s1: Option<S>, c1: Option<S>, t2: Option<S>, s2: Option<S>, c2: Option<S>)
+    requires
+        storage_key_part_spec(t1, s1, c1) is Some, storage_key_part_spec(t2, s2, c2) is Some,
+        (storage_key_part_spec(t1, s1, c1), c1) == (storage_key_part_spec(t2, s2, c2), c2),
+    ensures t1 == t2, s1 == s2, c1 == s1,
+{
 }
 
 /// Grant site of a loop (lifecycle.rs `threads[th]`).
@@ -246,21 +291,41 @@ pub enum PartitionKey<S, L> {
 
 /// A `CoreResourceMsg` from a script, reduced to what routing needs.
 pub enum NetRequest<S> {
-    /// Fetch, cookies, keep-alive, file manager, ...: acts in the loop's own partition.
-    InPartition,
-    /// History state messages: base state (entries move between partitions on navigation).
-    History,
-    /// `NetworkMediator(origin)`: registered domain of that origin.
-    Mediator { origin_site: Option<S> },
+    /// Fetch, cookies, keep-alive, file manager, history state, ...: acts in the loop's own
+    /// partition, if all claims hold.
+    InPartition(Vec<NetClaim<S>>),
     /// Exit, list/clear/delete-all, embedder, cache-to-disk, memory report, token, grant,
     /// nested FromScript: never allowed from a script.
     Forbidden,
 }
 
+/// What a script message says about itself, or asks for.
+pub enum NetClaim<S> {
+    /// Site of an origin that a request acts for: the one that servers and the response
+    /// filters are told. `None` is opaque.
+    Origin(Option<S>),
+    /// Site of the origin or URL whose data the message reads or changes.
+    Owner(Option<S>),
+    /// A URL to fetch.
+    Fetch(FetchClaim<S>),
+    /// Any other comparison that the resource thread made itself.
+    Fact(bool),
+}
+
+pub struct FetchClaim<S> {
+    /// Site of the URL.
+    pub site: Option<S>,
+    /// It is the very URL that the scope's document was granted for.
+    pub is_document: bool,
+    /// `file:`
+    pub is_file: bool,
+    /// As a navigation: the event loop gets the response whatever origin it has.
+    pub navigates: bool,
+}
+
 /// Where a script message is processed.
 pub enum Route<'a, S, L> {
     Drop,
-    Base,
     Partition(&'a PartitionKey<S, L>),
 }
 
@@ -271,71 +336,138 @@ pub open spec fn key_from_grant<S, L>(el: L, top: Option<S>, site: Option<S>) ->
     }
 }
 
-pub enum RouteSpec<S, L> { Drop, Base, Partition(PartitionKey<S, L>) }
+/// What the constellation granted to one scope.
+pub struct NetGrant<S, L> {
+    pub key: PartitionKey<S, L>,
+    /// Site of the URL of the document that the scope belongs to. If the document is sandboxed,
+    /// it still has to request that URL, in an opaque partition.
+    pub document: Option<S>,
+    /// The document is a local file, so it may read others.
+    pub reads_files: bool,
+}
 
-pub open spec fn net_route_spec<S, L>(grants: Map<L, PartitionKey<S, L>>, el: L, req: NetRequest<S>) -> RouteSpec<S, L> {
-    if !grants.contains_key(el) { RouteSpec::Drop } else {
-        match req {
-            NetRequest::Forbidden => RouteSpec::Drop,
-            NetRequest::History => RouteSpec::Base,
-            NetRequest::InPartition => RouteSpec::Partition(grants[el]),
-            NetRequest::Mediator { origin_site } => match grants[el] {
-                PartitionKey::Site(_, s) => if origin_site == Some(s) { RouteSpec::Partition(grants[el]) } else { RouteSpec::Drop },
-                PartitionKey::Opaque(_) => RouteSpec::Drop,
-            },
-        }
+/// The frame site of a partition; `None` is opaque.
+pub open spec fn key_site<S, L>(key: PartitionKey<S, L>) -> Option<S> {
+    match key { PartitionKey::Site(_, site) => Some(site), PartitionKey::Opaque(_) => None }
+}
+
+pub open spec fn net_claim_ok<S, L>(grant: NetGrant<S, L>, claim: NetClaim<S>) -> bool {
+    match claim {
+        NetClaim::Origin(site) => site is None || site == key_site(grant.key),
+        NetClaim::Owner(site) => site is Some && site == key_site(grant.key),
+        NetClaim::Fetch(fetch) => fetch.is_document || (if fetch.is_file { grant.reads_files }
+            else { !fetch.navigates || (fetch.site is Some
+                && (fetch.site == key_site(grant.key) || fetch.site == grant.document)) }),
+        NetClaim::Fact(holds) => holds,
+    }
+}
+
+pub open spec fn net_claims_ok<S, L>(grant: NetGrant<S, L>, claims: Seq<NetClaim<S>>) -> bool {
+    forall|i: int| 0 <= i < claims.len() ==> net_claim_ok(grant, #[trigger] claims[i])
+}
+
+pub enum RouteSpec<S, L> { Drop, Partition(PartitionKey<S, L>) }
+
+pub open spec fn net_route_spec<S, L>(grants: Map<L, NetGrant<S, L>>, el: L, req: NetRequest<S>) -> RouteSpec<S, L> {
+    match req {
+        NetRequest::InPartition(claims) => if grants.contains_key(el) && net_claims_ok(grants[el], claims@) {
+            RouteSpec::Partition(grants[el].key)
+        } else { RouteSpec::Drop },
+        NetRequest::Forbidden => RouteSpec::Drop,
     }
 }
 
 pub open spec fn route_view<'a, S, L>(r: Route<'a, S, L>) -> RouteSpec<S, L> {
-    match r { Route::Drop => RouteSpec::Drop, Route::Base => RouteSpec::Base, Route::Partition(k) => RouteSpec::Partition(*k) }
+    match r { Route::Drop => RouteSpec::Drop, Route::Partition(k) => RouteSpec::Partition(*k) }
 }
 
 /// Partition of each script event loop of one (public or private) group.
 pub struct NetGrants<L, S> {
-    pub grants: HashMap<L, PartitionKey<S, L>>,
+    pub grants: HashMap<L, NetGrant<S, L>>,
+}
+
+impl<S: PartialEq, L> NetGrant<S, L> {
+    fn is_site(&self, site: &Option<S>) -> (r: bool)
+        requires obeys_concrete_eq::<S>(),
+        ensures r == (site is Some && *site == key_site(self.key)),
+    {
+        proof { reveal(obeys_concrete_eq); }
+        match (site, &self.key) {
+            (Some(site), PartitionKey::Site(_, own)) => site.eq(own),
+            _ => false,
+        }
+    }
+
+    fn claim_holds(&self, claim: &NetClaim<S>) -> (r: bool)
+        requires obeys_concrete_eq::<S>(),
+        ensures r == net_claim_ok(*self, *claim),
+    {
+        match claim {
+            NetClaim::Origin(site) => site.is_none() || self.is_site(site),
+            NetClaim::Owner(site) => self.is_site(site),
+            NetClaim::Fetch(fetch) => {
+                if fetch.is_document { return true; }
+                if fetch.is_file { return self.reads_files; }
+                !fetch.navigates || self.is_site(&fetch.site)
+                    || (fetch.site.is_some() && same_site(&fetch.site, &self.document))
+            },
+            NetClaim::Fact(holds) => *holds,
+        }
+    }
 }
 
 impl<L: Eq + Hash + Copy, S: PartialEq> NetGrants<L, S> {
-    pub open spec fn view(&self) -> Map<L, PartitionKey<S, L>> { self.grants@ }
+    pub open spec fn view(&self) -> Map<L, NetGrant<S, L>> { self.grants@ }
 
     /// An opaque partition belongs to exactly one loop.
     pub open spec fn inv(&self) -> bool {
         &&& hash_map_inv(&self.grants)
-        &&&         forall|el: L| #[trigger] self.view().contains_key(el) && self.view()[el] is Opaque
-            ==> self.view()[el] == PartitionKey::<S, L>::Opaque(el)
+        &&&         forall|el: L| #[trigger] self.view().contains_key(el) && self.view()[el].key is Opaque
+            ==> self.view()[el].key == PartitionKey::<S, L>::Opaque(el)
     }
 
     pub fn new() -> (r: Self)
-        ensures r.view() == Map::<L, PartitionKey<S, L>>::empty(), r.inv(),
+        ensures r.view() == Map::<L, NetGrant<S, L>>::empty(), r.inv(),
     {
         NetGrants { grants: HashMap::new() }
     }
 
-    /// `GrantEventLoop`: the first grant for a scope fixes its partition (top, frame); an
-    /// opaque top or frame gives a partition of the scope's own.
-    pub fn grant(&mut self, el: L, top: Option<S>, site: Option<S>)
+    /// `GrantEventLoop`: the first grant for a scope fixes its partition (top, frame) and
+    /// document; an opaque top or frame gives a partition of the scope's own.
+    pub fn grant(&mut self, el: L, top: Option<S>, site: Option<S>, document: Option<S>, reads_files: bool)
         requires lawful::<L, L, S>(), old(self).inv(),
         ensures
             final(self).inv(),
             final(self).view() == (if old(self).view().contains_key(el) { old(self).view() }
-                else { old(self).view().insert(el, key_from_grant(el, top, site)) }),
+                else { old(self).view().insert(el,
+                    NetGrant { key: key_from_grant(el, top, site), document, reads_files }) }),
     {
         if !self.grants.contains_key(&el) {
             let key = match (top, site) {
                 (Some(t), Some(s)) => PartitionKey::Site(t, s),
                 _ => PartitionKey::Opaque(el),
             };
-            self.grants.insert(el, key);
+            self.grants.insert(el, NetGrant { key, document, reads_files });
         }
+    }
+
+    /// The channel of `el` is closed and empty: no message of it can follow.
+    pub fn forget(&mut self, el: L)
+        requires lawful::<L, L, S>(), old(self).inv(),
+        ensures final(self).inv(), final(self).view() == old(self).view().remove(el),
+    {
+        self.grants.remove(&el);
     }
 
     pub fn partition_of(&self, el: L) -> (r: Option<&PartitionKey<S, L>>)
         requires lawful::<L, L, S>(), self.inv(),
         ensures r is Some <==> self.view().contains_key(el),
-            r is Some ==> *r.unwrap() == self.view()[el],
+            r is Some ==> *r.unwrap() == self.view()[el].key,
     {
-        self.grants.get(&el)
+        match self.grants.get(&el) {
+            Some(grant) => Some(&grant.key),
+            None => None,
+        }
     }
 
     /// Where a script message from `el` is processed, or `Drop`. The partition comes from the
@@ -344,51 +476,81 @@ impl<L: Eq + Hash + Copy, S: PartialEq> NetGrants<L, S> {
         requires lawful::<L, L, S>(), self.inv(),
         ensures route_view(r) == net_route_spec(self.view(), el, *req),
     {
-        if let NetRequest::Forbidden = req { return Route::Drop; }
-        let Some(key) = self.grants.get(&el) else { return Route::Drop };
-        match req {
-            NetRequest::History => Route::Base,
-            NetRequest::Mediator { origin_site } => match key {
-                PartitionKey::Site(_, s) => {
-                    proof { reveal(obeys_concrete_eq); }
-                    match origin_site {
-                        Some(o) => if o.eq(s) { Route::Partition(key) } else { Route::Drop },
-                        None => Route::Drop,
-                    }
-                },
-                PartitionKey::Opaque(_) => Route::Drop,
-            },
-            _ => Route::Partition(key),
+        let NetRequest::InPartition(claims) = req else { return Route::Drop };
+        let Some(grant) = self.grants.get(&el) else { return Route::Drop };
+        let mut i: usize = 0;
+        while i < claims.len()
+            invariant
+                0 <= i <= claims@.len(), obeys_concrete_eq::<S>(),
+                *req == NetRequest::InPartition(*claims),
+                self.view().contains_key(el), *grant == self.view()[el],
+                forall|k: int| 0 <= k < i ==> net_claim_ok(*grant, #[trigger] claims@[k]),
+            decreases claims@.len() - i,
+        {
+            if !grant.claim_holds(&claims[i]) {
+                assert(!net_claim_ok(*grant, claims@[i as int]));
+                assert(!net_claims_ok(*grant, claims@));
+                return Route::Drop;
+            }
+            i += 1;
         }
+        assert(net_claims_ok(*grant, claims@));
+        Route::Partition(&grant.key)
     }
 }
 
 /// A routed partition is the loop's own grant; an opaque one is the loop itself; so the state
 /// that a script message touches is never another site's or another opaque loop's.
-pub proof fn lemma_net_route_own_partition<S, L>(grants: Map<L, PartitionKey<S, L>>, el: L, req: NetRequest<S>)
+pub proof fn lemma_net_route_own_partition<S, L>(grants: Map<L, NetGrant<S, L>>, el: L, req: NetRequest<S>)
     requires
-        forall|e: L| #[trigger] grants.contains_key(e) && grants[e] is Opaque ==> grants[e] == PartitionKey::<S, L>::Opaque(e),
+        forall|e: L| #[trigger] grants.contains_key(e) && grants[e].key is Opaque
+            ==> grants[e].key == PartitionKey::<S, L>::Opaque(e),
     ensures
-        match net_route_spec(grants, el, req) {
-            RouteSpec::Partition(k) => k == grants[el] && (k is Opaque ==> k == PartitionKey::<S, L>::Opaque(el))
-                && (req is Mediator ==> k is Site && req->origin_site == Some(k->Site_1)),
-            RouteSpec::Base => req is History && grants.contains_key(el),
-            RouteSpec::Drop => true,
+        net_route_spec(grants, el, req) is Partition ==> {
+            let key = net_route_spec(grants, el, req)->Partition_0;
+            key == grants[el].key && (key is Opaque ==> key == PartitionKey::<S, L>::Opaque(el))
         },
         (req is Forbidden || !grants.contains_key(el)) ==> net_route_spec(grants, el, req) is Drop,
 {
+}
+
+/// What an accepted message can say and get: it acts for no other site than the granted one;
+/// it reads a response as a navigation only from the granted site or that of its document; and
+/// it reads a local file only if its document is one, or if it is that document.
+pub proof fn lemma_net_claims_are_of_site<S, L>(
+    grants: Map<L, NetGrant<S, L>>, el: L, claims: Vec<NetClaim<S>>, i: int)
+    requires
+        net_route_spec(grants, el, NetRequest::InPartition(claims)) is Partition,
+        0 <= i < claims@.len(),
+    ensures ({
+        let site = key_site(grants[el].key);
+        match claims@[i] {
+            NetClaim::Origin(claimed) => claimed is None || claimed == site,
+            NetClaim::Owner(claimed) => claimed is Some && claimed == site,
+            NetClaim::Fetch(fetch) => !fetch.is_document ==> {
+                &&& fetch.is_file ==> grants[el].reads_files
+                &&& fetch.navigates && !fetch.is_file ==> fetch.site is Some
+                    && (fetch.site == site || fetch.site == grants[el].document)
+            },
+            NetClaim::Fact(holds) => holds,
+        }
+    }),
+{
+    assert(net_claims_ok(grants[el], claims@));
+    assert(net_claim_ok(grants[el], claims@[i]));
 }
 
 /// Granted scopes with different (top, frame) pairs never share network state: in
 /// particular an a.com frame under b.com and an a.com tab (or an a.com frame under c.com)
 /// are routed to different partitions, whatever they send.
 pub proof fn lemma_net_top_level_separation<S, L>(
-    grants: Map<L, PartitionKey<S, L>>, e1: L, e2: L, r1: NetRequest<S>, r2: NetRequest<S>,
+    grants: Map<L, NetGrant<S, L>>, e1: L, e2: L, r1: NetRequest<S>, r2: NetRequest<S>,
     t1: Option<S>, s1: Option<S>, t2: Option<S>, s2: Option<S>)
     requires
-        forall|e: L| #[trigger] grants.contains_key(e) && grants[e] is Opaque ==> grants[e] == PartitionKey::<S, L>::Opaque(e),
-        grants.contains_key(e1), grants[e1] == key_from_grant(e1, t1, s1),
-        grants.contains_key(e2), grants[e2] == key_from_grant(e2, t2, s2),
+        forall|e: L| #[trigger] grants.contains_key(e) && grants[e].key is Opaque
+            ==> grants[e].key == PartitionKey::<S, L>::Opaque(e),
+        grants.contains_key(e1), grants[e1].key == key_from_grant(e1, t1, s1),
+        grants.contains_key(e2), grants[e2].key == key_from_grant(e2, t2, s2),
         net_route_spec(grants, e1, r1) is Partition, net_route_spec(grants, e2, r2) is Partition,
         e1 != e2 && (t1 != t2 || s1 != s2 || t1 is None || s1 is None),
     ensures
@@ -582,13 +744,13 @@ pub proof fn lemma_split_loop_key_injective<S>(t1: Option<S>, s1: Option<S>, t2:
 /// that belongs to that very scope; web storage accepts one and the same partition.
 pub proof fn lemma_split_loop_one_partition<L, W, S>(
     private: bool, attempts: Seq<LoopGrant<S>>, i: int, j: int,
-    net: Map<L, PartitionKey<S, L>>, storage: Map<L, StorageGrant<W, S>>, e1: L, e2: L,
+    net: Map<L, NetGrant<S, L>>, storage: Map<L, StorageGrant<W, S>>, e1: L, e2: L,
     r1: NetRequest<S>, r2: NetRequest<S>, q1: StorageRequest<W, S>, q2: StorageRequest<W, S>)
     requires
         loop_holds(new_binding(true, private), attempts, i),
         loop_holds(new_binding(true, private), attempts, j),
-        net.contains_key(e1), net[e1] == key_from_grant(e1, attempts[i].1, attempts[i].2),
-        net.contains_key(e2), net[e2] == key_from_grant(e2, attempts[j].1, attempts[j].2),
+        net.contains_key(e1), net[e1].key == key_from_grant(e1, attempts[i].1, attempts[i].2),
+        net.contains_key(e2), net[e2].key == key_from_grant(e2, attempts[j].1, attempts[j].2),
         storage.contains_key(e1), storage[e1].top == attempts[i].1, storage[e1].site == attempts[i].2,
         storage.contains_key(e2), storage[e2].top == attempts[j].1, storage[e2].site == attempts[j].2,
     ensures
@@ -605,11 +767,120 @@ pub proof fn lemma_split_loop_one_partition<L, W, S>(
 // ---------------------------------------------------------------------------------------------
 // Navigation: which site a document is granted, and which URLs its event loop may claim
 
+/// Where the bytes of a document come from.
+#[derive(Clone, Debug)]
+pub enum DocumentContent<S> {
+    /// The response to a request for its URL.
+    Requested,
+    /// An event loop: about:blank, about:srcdoc, and results of `javascript:` URLs. `S` is the
+    /// site granted to the document that wrote it; `None` is opaque.
+    Authored(Option<S>),
+}
+
+/// What an event loop says about a document that it wants the constellation to load, reduced to
+/// what decides whose site the document may get.
+pub struct LoadRequest {
+    pub url: LoadUrlKind,
+    /// It comes with the result of a `javascript:` URL.
+    pub has_result: bool,
+    /// It comes with the text of a `srcdoc` attribute.
+    pub has_srcdoc: bool,
+    /// It comes with the text of a crash page.
+    pub has_crash: bool,
+}
+
+pub enum LoadUrlKind {
+    /// about:blank
+    Blank,
+    /// about:srcdoc
+    Srcdoc,
+    /// The event loop evaluates these itself, and sends the result.
+    JavaScript,
+    /// file:
+    File,
+    Other,
+}
+
+/// Which document a load replaces.
+#[derive(Clone, Copy)]
+pub enum LoadTarget {
+    /// The one that the message comes from.
+    Itself,
+    /// That of an iframe in the one that the message comes from.
+    Child,
+}
+
+/// Whose document it is that an event loop asks for.
+pub enum LoadContent {
+    /// The server's.
+    Requested,
+    /// The one that it replaces. The constellation takes the URL from there, too, and checks
+    /// that the sender hosts it.
+    Replaced,
+    /// The one that the message names as its creator, which the sender must host.
+    Creator,
+    /// The one around the iframe, which the message comes from.
+    Parent,
+    /// Show about:blank with an opaque origin instead.
+    Blocked,
+}
+
+pub open spec fn load_content_spec(request: LoadRequest, target: LoadTarget, reads_files: bool) -> Option<LoadContent> {
+    if request.has_crash || request.url is JavaScript { None }
+    else if request.has_result { if request.has_srcdoc { None } else { Some(LoadContent::Replaced) } }
+    else if request.url is Srcdoc { if target is Child { Some(LoadContent::Parent) } else { None } }
+    else if request.has_srcdoc { None }
+    else if request.url is Blank { Some(LoadContent::Creator) }
+    else if request.url is File && !reads_files { Some(LoadContent::Blocked) }
+    else { Some(LoadContent::Requested) }
+}
+
+/// Whose content the document has that an event loop asks for; `None`: refuse the message.
+/// `reads_files`: the document it comes from is a local file.
+pub fn load_content(request: &LoadRequest, target: LoadTarget, reads_files: bool) -> (r: Option<LoadContent>)
+    ensures r == load_content_spec(*request, target, reads_files),
+{
+    if request.has_crash { return None; }
+    if request.has_result {
+        return match request.url {
+            LoadUrlKind::JavaScript => None,
+            _ => if request.has_srcdoc { None } else { Some(LoadContent::Replaced) },
+        };
+    }
+    match request.url {
+        LoadUrlKind::JavaScript => None,
+        LoadUrlKind::Srcdoc => match target {
+            LoadTarget::Child => Some(LoadContent::Parent),
+            LoadTarget::Itself => None,
+        },
+        _ if request.has_srcdoc => None,
+        LoadUrlKind::Blank => Some(LoadContent::Creator),
+        LoadUrlKind::File if !reads_files => Some(LoadContent::Blocked),
+        _ => Some(LoadContent::Requested),
+    }
+}
+
+/// Text that an event loop sent never passes for the response of a server, or for that of a
+/// document that the sender does not host.
+pub proof fn lemma_sent_content_is_authored(request: LoadRequest, target: LoadTarget, reads_files: bool)
+    ensures ({
+        let content = load_content_spec(request, target, reads_files);
+        &&& request.has_crash ==> content is None
+        &&& request.has_result || request.has_srcdoc ==>
+            content is None || content->0 is Replaced || content->0 is Parent
+        &&& content is Some && content->0 is Requested ==>
+            !request.has_crash && !request.has_result && !request.has_srcdoc
+            && (request.url is File ==> reads_files)
+        &&& content is Some && content->0 is Parent ==> target is Child
+    }),
+{
+}
+
 /// How the site that a document's channels are granted follows from the site of its URL.
 pub enum DocumentGrant<S> {
     /// The site of its URL.
     Url,
-    /// about:blank and about:srcdoc: that of the document it inherits its origin from.
+    /// Not requested: that of the document that wrote it.
     Inherited(Option<S>),
     /// Sandboxed: none.
     Opaque,
@@ -622,6 +893,8 @@ pub struct DocumentSite<S> {
     /// Site of the URL that the pipeline requests; `None` if it has no host.
     url: Option<S>,
     grant: DocumentGrant<S>,
+    /// Its content is not that of its URL.
+    authored: bool,
 }
 
 /// Why a navigation leaves the pipeline that sent its request, as claimed by the event loop.
@@ -633,17 +906,27 @@ pub enum NavigationMove<S> {
 }
 
 pub closed spec fn document_site_spec<S>(
-    sandboxed: bool, inherits: bool, creator: Option<S>, url: Option<S>) -> DocumentSite<S> {
+    sandboxed: bool, content: DocumentContent<S>, url: Option<S>) -> DocumentSite<S> {
     DocumentSite {
         url,
-        grant: if sandboxed { DocumentGrant::Opaque }
-            else if inherits { DocumentGrant::Inherited(creator) }
-            else { DocumentGrant::Url },
+        grant: if sandboxed { DocumentGrant::Opaque } else {
+            match content {
+                DocumentContent::Requested => DocumentGrant::Url,
+                // The URL is that of the author's document. If not, or if that is sandboxed, the
+                // document cannot be granted what its URL suggests.
+                DocumentContent::Authored(author) => if url is None || url == author {
+                    DocumentGrant::Inherited(author)
+                } else { DocumentGrant::Opaque },
+            }
+        },
+        authored: content is Authored,
     }
 }
 
 impl<S> DocumentSite<S> {
     pub closed spec fn url_spec(self) -> Option<S> { self.url }
+
+    pub closed spec fn authored_spec(self) -> bool { self.authored }
 
     pub closed spec fn granted_spec(self) -> Option<S> {
         match self.grant {
@@ -660,27 +943,44 @@ impl<S> DocumentSite<S> {
 
     /// Site for the pipeline that takes the navigation over; `None`: refused.
     pub closed spec fn after_move_spec(self, m: NavigationMove<S>) -> Option<DocumentSite<S>> {
-        match m {
+        if self.authored { None } else { match m {
             NavigationMove::Redirect { from, to } => if self.admits_url_spec(from) && to is Some {
-                Some(document_site_spec(self.grant is Opaque, false, None, to))
+                Some(document_site_spec(self.grant is Opaque, DocumentContent::Requested, to))
             } else { None },
             NavigationMove::SandboxedResponse { from } => if self.admits_url_spec(from) {
-                Some(document_site_spec(true, false, None, from))
+                Some(document_site_spec(true, DocumentContent::Requested, from))
             } else { None },
-        }
+        } }
     }
 }
 
 impl<S: PartialEq> DocumentSite<S> {
-    /// `url`: site of the URL to request. `inherits`: the document gets its origin from a
-    /// document that was granted `creator`.
-    pub fn new(sandboxed: bool, inherits: bool, creator: Option<S>, url: Option<S>) -> (r: Self)
-        ensures r == document_site_spec(sandboxed, inherits, creator, url),
+    /// `url`: site of the URL that the document has.
+    pub fn new(sandboxed: bool, content: DocumentContent<S>, url: Option<S>) -> (r: Self)
+        requires obeys_concrete_eq::<S>(),
+        ensures r == document_site_spec(sandboxed, content, url),
     {
-        let grant = if sandboxed { DocumentGrant::Opaque }
-            else if inherits { DocumentGrant::Inherited(creator) }
-            else { DocumentGrant::Url };
-        DocumentSite { url, grant }
+        let authored = match &content {
+            DocumentContent::Requested => false,
+            DocumentContent::Authored(_) => true,
+        };
+        let grant = if sandboxed { DocumentGrant::Opaque } else {
+            match content {
+                DocumentContent::Requested => DocumentGrant::Url,
+                DocumentContent::Authored(author) => if url.is_none() || same_site(&url, &author) {
+                    DocumentGrant::Inherited(author)
+                } else { DocumentGrant::Opaque },
+            }
+        };
+        DocumentSite { url, grant, authored }
+    }
+
+    /// Whether the document is shown with a URL whose site it is not granted, so that its event
+    /// loop has to be told that its origin is opaque.
+    pub fn is_opaque_for_its_url(&self) -> (r: bool)
+        ensures r == (self.url_spec() is Some && self.granted_spec() is None),
+    {
+        self.url.is_some() && self.granted().is_none()
     }
 
     /// The site to grant the pipeline's channels; `None` is opaque.
@@ -713,15 +1013,17 @@ impl<S: PartialEq> DocumentSite<S> {
         requires obeys_concrete_eq::<S>(),
         ensures r == self.after_move_spec(m),
     {
+        // There was no request, so there is no response.
+        if self.authored { return None; }
         match m {
             NavigationMove::Redirect { from, to } => {
                 if !self.admits_url(&from) || to.is_none() { return None; }
                 let sandboxed = match self.grant { DocumentGrant::Opaque => true, _ => false };
-                Some(Self::new(sandboxed, false, None, to))
+                Some(Self::new(sandboxed, DocumentContent::Requested, to))
             },
             NavigationMove::SandboxedResponse { from } => {
                 if !self.admits_url(&from) { return None; }
-                Some(Self::new(true, false, None, from))
+                Some(Self::new(true, DocumentContent::Requested, from))
             },
         }
     }
@@ -743,23 +1045,61 @@ pub open spec fn navigation_run<S>(start: DocumentSite<S>, moves: Seq<Navigation
 /// After any chain of redirects and handovers, a document that is shown with a URL of some
 /// site runs with the channels of that very site, or with opaque ones.
 pub proof fn lemma_navigation_url_matches_grant<S>(
-    sandboxed: bool, inherits: bool, creator: Option<S>, url: Option<S>, moves: Seq<NavigationMove<S>>,
+    sandboxed: bool, content: DocumentContent<S>, url: Option<S>, moves: Seq<NavigationMove<S>>,
     claimed: Option<S>)
     requires
-        inherits ==> url is None,
-        navigation_run(document_site_spec(sandboxed, inherits, creator, url), moves) is Some,
-        navigation_run(document_site_spec(sandboxed, inherits, creator, url), moves).unwrap().admits_url_spec(claimed),
+        navigation_run(document_site_spec(sandboxed, content, url), moves) is Some,
+        navigation_run(document_site_spec(sandboxed, content, url), moves).unwrap().admits_url_spec(claimed),
     ensures ({
-        let site = navigation_run(document_site_spec(sandboxed, inherits, creator, url), moves).unwrap();
+        let site = navigation_run(document_site_spec(sandboxed, content, url), moves).unwrap();
         &&& site.granted_spec() is None || claimed is None || claimed == site.granted_spec()
         &&& sandboxed ==> site.granted_spec() is None
     }),
     decreases moves.len(),
 {
-    let start = document_site_spec(sandboxed, inherits, creator, url);
+    let start = document_site_spec(sandboxed, content, url);
     if moves.len() > 0 {
         if sandboxed { lemma_navigation_sandbox_kept(start, moves); }
     }
+}
+
+/// Where the content of a document came from that is granted a site `s`, after any chain of
+/// redirects and handovers: either a server of `s` answered a request of this navigation for a
+/// URL of `s`, or a document that was itself granted `s` wrote it, and then there were no
+/// requests at all. So an event loop cannot have content that it wrote run as another site.
+pub proof fn lemma_granted_content_is_of_site<S>(
+    sandboxed: bool, content: DocumentContent<S>, url: Option<S>, moves: Seq<NavigationMove<S>>)
+    requires
+        navigation_run(document_site_spec(sandboxed, content, url), moves) is Some,
+        navigation_run(document_site_spec(sandboxed, content, url), moves).unwrap().granted_spec() is Some,
+    ensures ({
+        let site = navigation_run(document_site_spec(sandboxed, content, url), moves).unwrap();
+        match content {
+            DocumentContent::Authored(author) => moves.len() == 0 && site.granted_spec() == author,
+            DocumentContent::Requested => !site.authored_spec() && site.url_spec() == site.granted_spec()
+                && site.url_spec() == (if moves.len() == 0 { url } else { moves.last()->to }),
+        }
+    }),
+    decreases moves.len(),
+{
+    let start = document_site_spec(sandboxed, content, url);
+    if moves.len() > 0 {
+        let before = moves.drop_last();
+        lemma_navigation_authored_kept(start, before);
+        lemma_navigation_authored_kept(start, moves);
+    }
+}
+
+/// Requests never turn authored content into requested content or the reverse.
+proof fn lemma_navigation_authored_kept<S>(start: DocumentSite<S>, moves: Seq<NavigationMove<S>>)
+    requires navigation_run(start, moves) is Some,
+    ensures
+        navigation_run(start, moves).unwrap().authored == start.authored,
+        start.authored ==> moves.len() == 0,
+        moves.len() > 0 ==> !(navigation_run(start, moves).unwrap().grant is Inherited),
+    decreases moves.len(),
+{
+    if moves.len() > 0 { lemma_navigation_authored_kept(start, moves.drop_last()); }
 }
 
 proof fn lemma_navigation_sandbox_kept<S>(start: DocumentSite<S>, moves: Seq<NavigationMove<S>>)
@@ -790,7 +1130,8 @@ pub proof fn lemma_navigation_hop_partition<S, L>(
 /// channels of any site.
 pub proof fn lemma_handed_over_response_is_opaque<S>(before: DocumentSite<S>, from: Option<S>)
     ensures
-        before.after_move_spec(NavigationMove::SandboxedResponse { from }) is Some <==> before.admits_url_spec(from),
+        before.after_move_spec(NavigationMove::SandboxedResponse { from }) is Some
+            <==> !before.authored_spec() && before.admits_url_spec(from),
         before.after_move_spec(NavigationMove::SandboxedResponse { from }) is Some ==>
             before.after_move_spec(NavigationMove::SandboxedResponse { from }).unwrap().granted_spec() is None,
 {
@@ -1129,6 +1470,12 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
                 old(self).wf(), old(self).senders@.contains_key(el), old(self).senders@[el] == entry,
                 self.senders@ == old(self).senders@.remove(el),
                 self.homes == homes,
+                forall|p: P| #![trigger homes@.contains_key(p)]
+                    old(self).homes@.contains_key(p) && old(self).homes@[p].event_loop != el ==>
+                        homes@.contains_key(p),
+                forall|p: P| #![trigger homes@.contains_key(p)]
+                    homes@.contains_key(p) ==> old(self).homes@.contains_key(p)
+                        && homes@[p] == old(self).homes@[p],
                 hash_map_inv(&self.senders), hash_map_inv(&self.namespaces),
                 forall|n: N| #![trigger self.namespaces@.contains_key(n)]
                     old(self).namespaces@.contains_key(n) && old(self).namespaces@[n] != el ==>
@@ -1572,26 +1919,57 @@ mod tests {
 
     #[test]
     fn document_claims_only_its_own_urls() {
-        let document = DocumentSite::new(false, false, None, site("a.com"));
+        let document = DocumentSite::new(false, DocumentContent::Requested, site("a.com"));
         assert_eq!(document.granted(), Some(&"a.com"));
         assert!(document.admits_url(&site("a.com")));
         assert!(!document.admits_url(&site("c.com")) && !document.admits_url(&None));
 
         // about:blank, also after `document.open()`.
-        let blank = DocumentSite::new(false, true, site("a.com"), None);
+        let blank = DocumentSite::new(false, DocumentContent::Authored(site("a.com")), None);
         assert_eq!(blank.granted(), Some(&"a.com"));
         assert!(blank.admits_url(&None) && blank.admits_url(&site("a.com")));
         assert!(!blank.admits_url(&site("c.com")));
 
-        let sandboxed = DocumentSite::new(true, false, None, site("a.com"));
+        let sandboxed = DocumentSite::new(true, DocumentContent::Requested, site("a.com"));
         assert_eq!(sandboxed.granted(), None);
         assert!(sandboxed.admits_url(&site("a.com")) && !sandboxed.admits_url(&site("c.com")));
     }
 
     #[test]
+    fn authored_document_never_gets_another_site() {
+        use LoadContent::*;
+        let content = |url, has_result, has_srcdoc, has_crash, target| {
+            let request = LoadRequest { url, has_result, has_srcdoc, has_crash };
+            load_content(&request, target, false)
+        };
+        let (own, child) = (LoadTarget::Itself, LoadTarget::Child);
+        assert!(matches!(content(LoadUrlKind::Other, false, false, false, own), Some(Requested)));
+        assert!(matches!(content(LoadUrlKind::Other, true, false, false, own), Some(Replaced)));
+        assert!(matches!(content(LoadUrlKind::Blank, false, false, false, child), Some(Creator)));
+        assert!(matches!(content(LoadUrlKind::Srcdoc, false, true, false, child), Some(Parent)));
+        assert!(matches!(content(LoadUrlKind::File, false, false, false, child), Some(Blocked)));
+        assert!(content(LoadUrlKind::Srcdoc, false, true, false, own).is_none());
+        assert!(content(LoadUrlKind::Other, false, true, false, own).is_none());
+        assert!(content(LoadUrlKind::Other, false, false, true, own).is_none());
+        assert!(content(LoadUrlKind::JavaScript, false, false, false, own).is_none());
+
+        // The result of a `javascript:` URL, with the URL of the document that ran it.
+        let authored = |author, url| DocumentSite::new(false, DocumentContent::Authored(site(author)), site(url));
+        assert_eq!(authored("a.com", "a.com").granted(), Some(&"a.com"));
+        assert!(!authored("a.com", "a.com").is_opaque_for_its_url());
+        for author in ["", "b.com"] {
+            assert_eq!(authored(author, "a.com").granted(), None);
+            assert!(authored(author, "a.com").is_opaque_for_its_url());
+        }
+        // There was no request that could be redirected.
+        let redirect = NavigationMove::Redirect { from: site("b.com"), to: site("a.com") };
+        assert!(authored("b.com", "b.com").after_move(redirect).is_none());
+    }
+
+    #[test]
     fn redirect_moves_to_the_next_site() {
         let redirect = |from, to| NavigationMove::Redirect { from: site(from), to: site(to) };
-        let first = DocumentSite::new(false, false, None, site("a.com"));
+        let first = DocumentSite::new(false, DocumentContent::Requested, site("a.com"));
         assert!(first.after_move(redirect("b.com", "c.com")).is_none());
         assert!(first.after_move(redirect("a.com", "")).is_none());
         let second = first.after_move(redirect("a.com", "b.com")).unwrap();
@@ -1600,7 +1978,7 @@ mod tests {
         assert_eq!(third.granted(), Some(&"c.com"));
         assert!(!third.admits_url(&site("a.com")));
 
-        let sandboxed = DocumentSite::new(true, false, None, site("a.com"));
+        let sandboxed = DocumentSite::new(true, DocumentContent::Requested, site("a.com"));
         let sandboxed = sandboxed.after_move(redirect("a.com", "c.com")).unwrap();
         assert_eq!(sandboxed.granted(), None);
         assert!(sandboxed.admits_url(&site("c.com")) && !sandboxed.admits_url(&site("a.com")));
@@ -1609,7 +1987,7 @@ mod tests {
     #[test]
     fn handed_over_response_is_opaque() {
         let response = |from| NavigationMove::SandboxedResponse { from: site(from) };
-        let first = DocumentSite::new(false, false, None, site("a.com"));
+        let first = DocumentSite::new(false, DocumentContent::Requested, site("a.com"));
         assert!(first.after_move(response("c.com")).is_none());
         let sandboxed = first.after_move(response("a.com")).unwrap();
         assert_eq!(sandboxed.granted(), None);

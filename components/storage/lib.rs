@@ -6,6 +6,7 @@ pub mod cache_storage;
 pub mod client_storage;
 mod data_directory;
 mod indexeddb;
+mod partition;
 pub(crate) mod shared;
 mod storage_thread;
 mod webstorage;

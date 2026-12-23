@@ -23,8 +23,8 @@ use hyper::{Request as HyperRequest, Response as HyperResponse};
 use net::test_util::{Server, make_body, make_server, replace_host_table};
 use servo::protocol_handler::ProtocolRegistry;
 use servo::{
-    CreateNewWebViewRequest, JSValue, LoadStatus, RenderingContext, ServoBuilder, WebView,
-    WebViewBuilder, WebViewDelegate,
+    CreateNewWebViewRequest, JSValue, JavaScriptEvaluationError, LoadStatus, RenderingContext,
+    ServoBuilder, WebView, WebViewBuilder, WebViewDelegate,
 };
 use servo_config::prefs::Preferences;
 use url::Url;
@@ -99,6 +99,7 @@ struct Browser {
 impl Browser {
     /// Open `http://{host}{path}`. What the server does depends on the path:
     /// - `/embed/x.test/path`: a page with an iframe of `x.test/path`
+    /// - `/embed-sandboxed/x.test/path`: the same, but with `sandbox=allow-scripts`
     /// - `/to/302/x.test/path`: a redirect to `x.test/path` with status 302, setting a cookie
     /// - `/bounce`: a redirect to `/bounce` of `b.test`, or of `a.test` if it is `b.test`
     /// - `/sandbox/`: a page with `Content-Security-Policy: sandbox allow-scripts`
@@ -194,7 +195,13 @@ impl Browser {
                 }
                 let iframe = match path.strip_prefix("/embed/") {
                     Some(frame) => format!("<iframe src='{}'></iframe>", absolute(frame)),
-                    None => String::new(),
+                    None => match path.strip_prefix("/embed-sandboxed/") {
+                        Some(frame) => format!(
+                            "<iframe sandbox='allow-scripts' src='{}'></iframe>",
+                            absolute(frame)
+                        ),
+                        None => String::new(),
+                    },
                 };
                 *response.body_mut() = make_body(
                     format!(
@@ -288,7 +295,8 @@ impl Browser {
 
     /// Do `navigate` and wait until `http://{last}` has loaded.
     fn wait_for_page(&self, last: &str, navigate: impl FnOnce()) {
-        self.eval(&self.webview, "window.left = true");
+        self.evaluate_now(&self.webview, "window.left = true")
+            .unwrap();
         navigate();
         let (host, path) = last.split_once('/').unwrap();
         let expected = format!("undefinedhttp://{host}:{}/{path}complete", self.port);
@@ -301,6 +309,51 @@ impl Browser {
         });
     }
 
+    /// Like [`Self::new`], but with `TestBinding`, which can do what a compromised event loop can.
+    fn with_attacks(split: bool, host: &str, path: &str) -> Self {
+        Self::new_with(split, host, path, |builder, mut preferences| {
+            preferences.dom_testbinding_enabled = true;
+            // This is how scripts get a storage key, and the Cache API.
+            preferences.dom_indexeddb_enabled = true;
+            preferences.dom_serviceworker_enabled = true;
+            builder.preferences(preferences)
+        })
+    }
+
+    /// Script for one of the attacks in `components/script/dom/testing/attacks.rs`.
+    fn attack(&self, kind: &str, url: &str, argument: &str) -> String {
+        let url = match url.split_once('/') {
+            Some((host, path)) if host.contains('.') => {
+                format!("http://{host}:{}/{path}", self.port)
+            },
+            _ => url.to_owned(),
+        };
+        format!("new TestBinding().attack({kind:?}, {url:?}, {argument:?})")
+    }
+
+    /// Give what should not happen some time to happen.
+    fn settle(&self) {
+        let start = Instant::now();
+        self.servo_test
+            .spin(|| start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Like `evaluate_javascript`, but does not wait until the page is loaded. If the browser
+    /// refuses a navigation whose document already started to load, that never happens.
+    fn evaluate_now(
+        &self,
+        page: &WebView,
+        script: &str,
+    ) -> Result<JSValue, JavaScriptEvaluationError> {
+        let result = Rc::new(RefCell::new(None));
+        let callback_result = result.clone();
+        page.evaluate_javascript(script, move |value| {
+            *callback_result.borrow_mut() = Some(value)
+        });
+        self.servo_test.spin(|| result.borrow().is_none());
+        result.take().expect("no result")
+    }
+
     /// The requests since the last call.
     fn requests(&self) -> Vec<String> {
         std::mem::take(&mut *self.requests.lock().unwrap())
@@ -310,6 +363,21 @@ impl Browser {
         assert_eq!(self.delegate.crashes.get(), 0);
         self.delegate.popups.borrow_mut().clear();
     }
+}
+
+/// Tests with the split preference off and on.
+macro_rules! by_default_and_split {
+    ($function:ident, $by_default:ident, $when_split:ident) => {
+        #[test]
+        fn $by_default() {
+            $function(false);
+        }
+
+        #[test]
+        fn $when_split() {
+            $function(true);
+        }
+    };
 }
 
 /// b.test has an a.test iframe and opens an a.test popup: same browsing context group, same
@@ -339,7 +407,7 @@ fn iframe_and_popup_of_same_site(split: bool) {
     );
     assert_eq!(browser.delegate.popups.borrow().len(), 1);
 
-    // Storage is partitioned either way, but only split loops do not hear of the other one's.
+    // Storage is partitioned either way, and neither hears of the other one's.
     browser.eval_in(page, "frames[0]", "localStorage.setItem('key', 'iframe')");
     assert_eq!(browser.eval(popup, "localStorage.getItem('key')"), "null");
     browser.eval(popup, "localStorage.setItem('key', 'popup')");
@@ -349,7 +417,7 @@ fn iframe_and_popup_of_same_site(split: bool) {
             "frames[0]",
             "localStorage.getItem('key') + storageEvents"
         ),
-        if split { "iframe0" } else { "iframe1" }
+        "iframe0"
     );
     browser.finish();
 }
@@ -1049,3 +1117,311 @@ fn service_worker_messages() {
     );
     browser.finish();
 }
+
+/// An event loop of b.test asks for a document of a.test, or of its own site, but with content
+/// that it made up. Such a document must not get what belongs to a.test.
+fn made_up_documents(split: bool) {
+    let browser = Browser::with_attacks(split, "a.test", "/");
+    let page = &browser.webview;
+    browser.eval(
+        page,
+        "(document.cookie = 'secret=1; path=/', localStorage.secret = 1)",
+    );
+    // Such a document may run, but only with the origin of its author.
+    let is_stolen =
+        |text: &str| text.contains("stolen crash") || text.contains("stolen http://a.test");
+    let stolen = || {
+        let script = "document.title + ' ' + document.body.textContent";
+        match browser.evaluate_now(page, script) {
+            Ok(JSValue::String(text)) => is_stolen(&text),
+            _ => false,
+        }
+    };
+    let html = "<title>none</title><body><script>document.title = 'stolen ' + self.origin; \
+                parent.postMessage('stolen ' + self.origin, '*')</script>";
+
+    let mut failures = Vec::new();
+    // The last page is of a.test, but sandboxed by its server.
+    for url in ["b.test/", "b.test/embed/b.test", "a.test/sandbox/"] {
+        for kind in [
+            "javascript-result",
+            "javascript-result-redirected",
+            "crash-page",
+            "srcdoc",
+            "javascript-result-in-iframe",
+        ] {
+            if kind == "javascript-result-in-iframe" && !url.contains("embed") {
+                continue;
+            }
+            browser.go(url, url);
+            browser.eval(
+                page,
+                "(() => { window.received = []; addEventListener('message', e => \
+                    received.push(String(e.data))) })()",
+            );
+            browser.requests();
+            let target = if kind == "crash-page" {
+                "stolen crash"
+            } else {
+                html
+            };
+            browser.eval(page, &browser.attack(kind, "a.test/", target));
+            browser.settle();
+            if stolen() {
+                failures.push(format!("{url}: {kind}"));
+                continue;
+            }
+            let received = browser.evaluate_now(page, "String(window.received)");
+            if matches!(&received, Ok(JSValue::String(text)) if is_stolen(text)) {
+                failures.push(format!("{url}: {kind}, {received:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "run as another site: {failures:#?}");
+
+    // The result of a `javascript:` URL still replaces the document that ran it.
+    browser.go("a.test/embed/a.test", "a.test/embed/a.test");
+    for (window, setup) in [("frames[0]", "frames[0].location"), ("window", "location")] {
+        browser.eval(
+            page,
+            &format!(
+                "({setup} = 'javascript:\"<title>new</title>\" + (window.x = document.cookie)', 1)"
+            ),
+        );
+        let script = format!(
+            "{window}.document.title + {window}.document.body.textContent + \
+             {window}.document.cookie + {window}.localStorage.secret"
+        );
+        browser.wait_for("result of a javascript: URL", || {
+            matches!(
+                evaluate_javascript(&browser.servo_test, page.clone(), script.clone()),
+                Ok(JSValue::String(text)) if text == "newsecret=1secret=11"
+            )
+        });
+    }
+    browser.finish();
+}
+
+by_default_and_split!(
+    made_up_documents,
+    made_up_documents_are_refused,
+    made_up_documents_are_refused_when_split
+);
+
+/// What an event loop of b.test can read from the network thread.
+fn fetches_of_other_sites(split: bool) {
+    let directory = std::env::temp_dir().join(format!("servo-isolation-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("local.txt");
+    std::fs::write(&file, "local secret").unwrap();
+    let file = Url::from_file_path(&file).unwrap().to_string();
+
+    let browser = Browser::with_attacks(split, "b.test", "/");
+    let page = &browser.webview;
+    let read = |kind: &str, url: &str| browser.eval(page, &browser.attack(kind, url, ""));
+    let own = read("fetch-navigate", "b.test/");
+    assert!(own.contains("<title>page"), "{own}");
+    let mut failures = Vec::new();
+    for (kind, url) in [
+        ("fetch-navigate", file.as_str()),
+        ("fetch-no-cors", &file),
+        ("fetch-same-origin", &file),
+        ("fetch-navigate", "a.test/"),
+        ("fetch-same-origin", "a.test/"),
+        ("fetch-websocket", "a.test/"),
+        ("fetch-navigate-follow", "b.test/to/302/a.test/"),
+        ("select-file", &file),
+    ] {
+        browser.requests();
+        let answer = read(kind, url);
+        if answer.contains("local secret") ||
+            answer.contains("<title>page") ||
+            answer.contains("local.txt")
+        {
+            failures.push(format!("{kind} {url}"));
+        }
+        if !browser.requests().is_empty() {
+            failures.push(format!("{kind} {url} sent a request"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    std::fs::remove_dir_all(&directory).unwrap();
+    browser.finish();
+}
+
+by_default_and_split!(
+    fetches_of_other_sites,
+    fetches_of_other_sites_are_refused,
+    fetches_of_other_sites_are_refused_when_split
+);
+
+/// IndexedDB, Cache API and client storage of another origin. Only secure contexts have caches.
+fn storage_of_other_sites(split: bool) {
+    let browser = Browser::with_attacks(split, "127.0.0.1", "/");
+    let page = &browser.webview;
+    let create = "(() => {
+        window.created = 0;
+        const request = indexedDB.open('private');
+        request.onsuccess = () => { request.result.close(); created++ };
+        caches.open('private').then(() => created++);
+    })()";
+    browser.eval(page, create);
+    browser.wait_for("storage", || browser.eval(page, "created") == "2");
+    let ask = |kind: &str| browser.eval(page, &browser.attack(kind, "127.0.0.1/", "private"));
+    assert_eq!(ask("cache-names"), "private");
+    assert_eq!(ask("databases"), "private");
+
+    browser.go("b.test/", "b.test/");
+    assert_eq!(ask("cache-names"), "no answer");
+    assert_eq!(ask("databases"), "no answer");
+    assert_eq!(ask("storage-bottle"), "no answer");
+    assert_eq!(ask("database-paths"), "");
+    browser.finish();
+}
+
+by_default_and_split!(
+    storage_of_other_sites,
+    storage_of_other_sites_is_refused,
+    storage_of_other_sites_is_refused_when_split
+);
+
+/// A posted message reaches the event loop of the target only if the target has the origin that
+/// the sender asks for.
+fn posts_to_another_origin(split: bool) {
+    let browser = Browser::with_attacks(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    let notes = || browser.eval_in(page, "frames[0]", &browser.attack("notes", "b.test/", ""));
+    let post = |origin: &str| {
+        let script = format!("frames[0].postMessage('token for {origin}', '{origin}')");
+        browser.eval(page, &script);
+    };
+    let own = format!("http://b.test:{}", browser.port);
+    let others = [
+        format!("http://a.test:{}", browser.port),
+        "http://b.test:1".to_owned(),
+        format!("https://b.test:{}", browser.port),
+    ];
+    others.iter().for_each(|origin| post(origin));
+    post(&own);
+    post("*");
+    let notes = notes();
+    for origin in &others {
+        assert!(!notes.contains(&format!("token for {origin}")), "{notes}");
+    }
+    assert!(notes.contains(&format!("token for {own}")), "{notes}");
+    assert!(notes.contains("token for *"), "{notes}");
+    browser.finish();
+}
+
+by_default_and_split!(
+    posts_to_another_origin,
+    posts_to_another_origin_are_refused,
+    posts_to_another_origin_are_refused_when_split
+);
+
+/// The page around an iframe of another site must not learn where the iframe goes.
+fn navigations_of_other_sites(split: bool) {
+    let browser = Browser::with_attacks(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    browser.requests();
+    browser.eval_in(
+        page,
+        "frames[0]",
+        "(() => {
+            const form = document.createElement('form');
+            form.method = 'post';
+            form.action = '/next?token=1';
+            document.body.append(form);
+            form.submit();
+        })()",
+    );
+    browser.wait_for("navigation", || {
+        !browser.requests.lock().unwrap().is_empty()
+    });
+    assert_eq!(browser.requests(), ["POST b.test/next [] 0"]);
+    let notes = browser.eval(page, &browser.attack("notes", "a.test/", ""));
+    assert!(!notes.contains("token"), "{notes}");
+    browser.finish();
+}
+
+by_default_and_split!(
+    navigations_of_other_sites,
+    navigations_of_other_sites_are_hidden,
+    navigations_of_other_sites_are_hidden_when_split
+);
+
+/// An iframe of b.test navigates itself to a document that would get its origin from the
+/// a.test page around it.
+fn srcdoc_from_an_iframe(split: bool) {
+    let browser = Browser::with_attacks(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    let own_loop = browser.attack("loop", "a.test/", "");
+    let html = format!(
+        "<script>onmessage = e => e.source.postMessage({{ result: {own_loop} }}, '*')</script>"
+    );
+    for kind in ["srcdoc", "srcdoc-without-origin"] {
+        let attack = browser.attack(kind, "about:srcdoc", &html);
+        browser.eval_in(page, "frames[0]", &attack);
+        browser.settle();
+        assert_eq!(browser.delegate.crashes.get(), 0);
+        let page_loop = browser.eval(page, &own_loop);
+        assert_ne!(browser.eval_in(page, "frames[0]", &own_loop), page_loop);
+    }
+    browser.finish();
+}
+
+by_default_and_split!(
+    srcdoc_from_an_iframe,
+    srcdoc_from_an_iframe_is_refused,
+    srcdoc_from_an_iframe_is_refused_when_split
+);
+
+/// A sandboxed document has an opaque origin, so it cannot act for that of its URL.
+fn sandboxed_document_as_its_url(split: bool) {
+    let browser = Browser::with_attacks(split, "a.test", "/embed-sandboxed/a.test");
+    let page = &browser.webview;
+    browser.eval(
+        page,
+        "(() => {
+            window.received = [];
+            new BroadcastChannel('channel').onmessage = e => received.push(e.data);
+        })()",
+    );
+    let frame = browser.eval_in(page, "frames[0]", "new TestBinding().pipelineId");
+    let forge = format!(
+        "new TestBinding().forgeConstellationMessages('post', '{frame}', 'http://a.test:{}/', false)",
+        browser.port
+    );
+    browser.eval_in(page, "frames[0]", &forge);
+    let attack = browser.attack("storage-event", "a.test/embed-sandboxed/a.test", "1");
+    browser.eval_in(page, "frames[0]", &attack);
+    browser.settle();
+    assert_eq!(browser.eval(page, "received.join()"), "");
+    assert_eq!(browser.eval(page, "storageEvents"), "0");
+    browser.finish();
+}
+
+by_default_and_split!(
+    sandboxed_document_as_its_url,
+    sandboxed_document_cannot_act_as_its_url,
+    sandboxed_document_cannot_act_as_its_url_when_split
+);
+
+/// Memory reports contain the URLs of all open documents.
+fn memory_report(split: bool) {
+    let browser = Browser::with_attacks(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    let attack = browser.attack("memory-report", "b.test/", "");
+    browser.eval_in(page, "frames[0]", &attack);
+    browser.settle();
+    let result = browser.attack("memory-report-result", "b.test/", "");
+    let report = browser.eval_in(page, "frames[0]", &result);
+    assert!(!report.contains("a.test"), "{report}");
+    browser.finish();
+}
+
+by_default_and_split!(
+    memory_report,
+    memory_report_is_refused,
+    memory_report_is_refused_when_split
+);

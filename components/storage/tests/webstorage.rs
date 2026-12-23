@@ -2,16 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use net_traits::pub_domains::registered_domain_name;
 use profile::mem as profile_mem;
 use servo_base::generic_channel as base_channel;
 use servo_base::generic_channel::GenericSend;
-use net_traits::pub_domains::registered_domain_name;
 use servo_base::id::{ScriptEventLoopId, TEST_WEBVIEW_ID};
 use servo_default_resources as _;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use storage::DataDirectory;
-use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
+use storage_traits::{StorageScope, StorageThreads};
 
 pub(crate) struct WebStorageTest {
     data_directory: Option<DataDirectory>,
@@ -464,24 +464,58 @@ fn scoped_channel_rejects_other_sites() {
     let site_of = |url: &str| registered_domain_name(&ServoUrl::parse(url).unwrap());
     let a = ServoUrl::parse("https://a.com").unwrap().origin();
     let (loop_a, loop_b) = (ScriptEventLoopId::new(), ScriptEventLoopId::new());
-    for (event_loop, site) in [(loop_a, site_of("https://a.com")), (loop_b, site_of("https://b.com"))] {
-        let grant = WebStorageThreadMsg::Grant { event_loop, webview: TEST_WEBVIEW_ID, top_site: site.clone(), site };
+    for (event_loop, site) in [
+        (loop_a, site_of("https://a.com")),
+        (loop_b, site_of("https://b.com")),
+    ] {
+        let grant = WebStorageThreadMsg::Grant {
+            event_loop,
+            webview: TEST_WEBVIEW_ID,
+            top_site: site.clone(),
+            site,
+        };
         threads.send(grant).unwrap();
     }
-    let (scoped_a, scoped_b) = (threads.scoped_to(loop_a), threads.scoped_to(loop_b));
+    // The stamp only names the scope: for web storage, what it may do is in the grants.
+    let scope = |event_loop| StorageScope {
+        event_loop,
+        top_site: None,
+        site: None,
+    };
+    let (scoped_a, scoped_b) = (
+        threads.scoped_to(scope(loop_a)),
+        threads.scoped_to(scope(loop_b)),
+    );
     let get = |threads: &StorageThreads| {
         let (sender, receiver) = base_channel::channel().unwrap();
-        let msg = WebStorageThreadMsg::GetItem(sender, WebStorageType::Local, TEST_WEBVIEW_ID, a.clone(), "k".into());
+        let msg = WebStorageThreadMsg::GetItem(
+            sender,
+            WebStorageType::Local,
+            TEST_WEBVIEW_ID,
+            a.clone(),
+            "k".into(),
+        );
         threads.send(msg).unwrap();
         receiver.recv().ok()
     };
     let (sender, receiver) = base_channel::channel().unwrap();
-    let msg = WebStorageThreadMsg::SetItem(sender, WebStorageType::Local, TEST_WEBVIEW_ID, a.clone(), "k".into(), "v".into());
+    let msg = WebStorageThreadMsg::SetItem(
+        sender,
+        WebStorageType::Local,
+        TEST_WEBVIEW_ID,
+        a.clone(),
+        "k".into(),
+        "v".into(),
+    );
     scoped_a.send(msg).unwrap();
     assert!(receiver.recv().unwrap().is_ok());
     assert_eq!(get(&scoped_a), Some(Some("v".into())));
     assert_eq!(get(&scoped_b), None, "b.com's loop read a.com's storage");
-    assert_eq!(get(&threads.scoped_to(ScriptEventLoopId::new())), None, "ungranted loop got access");
+    assert_eq!(
+        get(&threads.scoped_to(scope(ScriptEventLoopId::new()))),
+        None,
+        "ungranted loop got access"
+    );
 }
 
 /// An a.com iframe under b.com and under c.com, and an a.com tab: three partitions for the
@@ -502,7 +536,11 @@ fn iframe_in_two_top_level_sites_is_partitioned() {
             site: site_of(frame),
         };
         threads.send(grant).unwrap();
-        threads.scoped_to(event_loop)
+        threads.scoped_to(StorageScope {
+            event_loop,
+            top_site: site_of(top),
+            site: site_of(frame),
+        })
     };
     let tab_a = scope("https://a.com", "https://a.com");
     let a_in_b = scope("https://b.com", "https://a.com");
@@ -512,13 +550,26 @@ fn iframe_in_two_top_level_sites_is_partitioned() {
     for storage_type in [WebStorageType::Local, WebStorageType::Session] {
         let set = |threads: &StorageThreads, value: &str| {
             let (sender, receiver) = base_channel::channel().unwrap();
-            let msg = WebStorageThreadMsg::SetItem(sender, storage_type, TEST_WEBVIEW_ID, a.clone(), "k".into(), value.into());
+            let msg = WebStorageThreadMsg::SetItem(
+                sender,
+                storage_type,
+                TEST_WEBVIEW_ID,
+                a.clone(),
+                "k".into(),
+                value.into(),
+            );
             threads.send(msg).unwrap();
             receiver.recv().ok()
         };
         let get = |threads: &StorageThreads| {
             let (sender, receiver) = base_channel::channel().unwrap();
-            let msg = WebStorageThreadMsg::GetItem(sender, storage_type, TEST_WEBVIEW_ID, a.clone(), "k".into());
+            let msg = WebStorageThreadMsg::GetItem(
+                sender,
+                storage_type,
+                TEST_WEBVIEW_ID,
+                a.clone(),
+                "k".into(),
+            );
             threads.send(msg).unwrap();
             receiver.recv().ok()
         };
@@ -526,12 +577,24 @@ fn iframe_in_two_top_level_sites_is_partitioned() {
         assert!(set(&a_in_b, "in b").unwrap().is_ok());
         assert_eq!(get(&tab_a), Some(Some("tab".into())), "{storage_type:?}");
         assert_eq!(get(&a_in_b), Some(Some("in b".into())), "{storage_type:?}");
-        assert_eq!(get(&a_in_b2), Some(Some("in b".into())), "same (top, frame) sites share");
-        assert_eq!(get(&a_in_c), Some(None), "a.com under c.com saw another partition");
+        assert_eq!(
+            get(&a_in_b2),
+            Some(Some("in b".into())),
+            "same (top, frame) sites share"
+        );
+        assert_eq!(
+            get(&a_in_c),
+            Some(None),
+            "a.com under c.com saw another partition"
+        );
         assert!(set(&a_in_c, "in c").unwrap().is_ok());
         assert_eq!(get(&a_in_b), Some(Some("in b".into())));
         assert_eq!(get(&tab_a), Some(Some("tab".into())));
-        assert_eq!(get(&a_in_sandboxed_top), None, "opaque top-level site got data access");
+        assert_eq!(
+            get(&a_in_sandboxed_top),
+            None,
+            "opaque top-level site got data access"
+        );
         // The unscoped (trusted) sender uses the first-party key.
         assert_eq!(get(&threads), Some(Some("tab".into())));
     }

@@ -7,6 +7,7 @@
 use std::fmt::Display;
 use std::marker::PhantomData;
 use std::panic::Location;
+use std::sync::Arc;
 #[cfg(feature = "multiprocess")]
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use ipc_channel::router::ROUTER;
 use ipc_channel::{IpcError, SerDeError};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
+use parking_lot::Mutex;
 use serde::de::VariantAccess;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -103,7 +105,12 @@ enum GenericSenderVariants<T: Serialize> {
     /// but replicating the API allows us to have one channel type as the receiver
     /// after routing the receiver .
     Crossbeam(crossbeam_channel::Sender<Result<T, SendError>>),
+    /// See [`GenericSender::stamped`]. Never in multiprocess mode, where the receiving end of an
+    /// IPC channel does the same.
+    Stamped(StampedSend<T>),
 }
+
+type StampedSend<T> = Arc<dyn Fn(T) -> SendResult + Send + Sync>;
 
 fn serialize_generic_sender_variants<T: Serialize, S: Serializer>(
     value: &GenericSenderVariants<T>,
@@ -133,6 +140,16 @@ fn serialize_generic_sender_variants<T: Serialize, S: Serializer>(
             let sender_clone_addr = Box::into_raw(Box::new(sender.clone())) as *mut _ as usize;
             s.serialize_newtype_variant("GenericSender", 1, "Crossbeam", &sender_clone_addr)
         },
+        GenericSenderVariants::Stamped(send) => {
+            if use_ipc() {
+                return Err(serde::ser::Error::custom(
+                    "Stamped sender found in multiprocess mode!",
+                ));
+            }
+            // As above.
+            let send_clone_addr = Box::into_raw(Box::new(send.clone())) as *mut _ as usize;
+            s.serialize_newtype_variant("GenericSender", 2, "Stamped", &send_clone_addr)
+        },
     }
 }
 
@@ -161,6 +178,7 @@ impl<'de, T: Serialize + Deserialize<'de>> serde::de::Visitor<'de> for GenericSe
         enum GenericSenderVariantNames {
             Ipc,
             Crossbeam,
+            Stamped,
         }
 
         let (variant_name, variant_data): (GenericSenderVariantNames, _) = data.variant()?;
@@ -183,6 +201,20 @@ impl<'de, T: Serialize + Deserialize<'de>> serde::de::Visitor<'de> for GenericSe
                 let sender = unsafe { Box::from_raw(ptr) };
                 Ok(GenericSenderVariants::Crossbeam(*sender))
             },
+            GenericSenderVariantNames::Stamped => {
+                if use_ipc() {
+                    return Err(serde::de::Error::custom(
+                        "Stamped sender found in multiprocess mode!",
+                    ));
+                }
+                let addr = variant_data.newtype_variant::<usize>()?;
+                let ptr = addr as *mut StampedSend<T>;
+                // SAFETY: We know we are in the same address space as the sender, so we can safely
+                // reconstruct the Box.
+                #[expect(unsafe_code)]
+                let send = unsafe { Box::from_raw(ptr) };
+                Ok(GenericSenderVariants::Stamped(*send))
+            },
         }
     }
 }
@@ -194,7 +226,7 @@ impl<'a, T: Serialize + Deserialize<'a>> Deserialize<'a> for GenericSender<T> {
     {
         d.deserialize_enum(
             "GenericSender",
-            &["Ipc", "Crossbeam"],
+            &["Ipc", "Crossbeam", "Stamped"],
             GenericSenderVisitor {
                 marker: PhantomData,
             },
@@ -214,6 +246,9 @@ where
             },
             GenericSenderVariants::Crossbeam(chan) => {
                 GenericSender(GenericSenderVariants::Crossbeam(chan.clone()))
+            },
+            GenericSenderVariants::Stamped(send) => {
+                GenericSender(GenericSenderVariants::Stamped(send.clone()))
             },
         }
     }
@@ -235,6 +270,7 @@ impl<T: Serialize> GenericSender<T> {
             GenericSenderVariants::Crossbeam(sender) => {
                 sender.send(Ok(msg)).map_err(|_| SendError::Disconnected)
             },
+            GenericSenderVariants::Stamped(send) => send(msg),
         }
     }
 
@@ -261,11 +297,65 @@ impl<T: Serialize> GenericSender<T> {
     }
 }
 
+/// Sends its last message when it is dropped.
+struct StampedTarget<U: Serialize> {
+    sender: GenericSender<U>,
+    closed: Option<U>,
+}
+
+impl<U: Serialize> Drop for StampedTarget<U> {
+    fn drop(&mut self) {
+        if let Some(closed) = self.closed.take() {
+            self.sender.send_or_ignore(closed);
+        }
+    }
+}
+
+impl<U: Serialize + Send + 'static> GenericSender<U> {
+    /// A sender that passes on every message to `self` as what `stamp` makes of it, and sends
+    /// `closed`, if any, when its last copy is dropped. Whoever holds it can neither reach `self` nor
+    /// choose the stamp.
+    ///
+    /// In single-process mode the sending thread itself does this. So a message is in the queue
+    /// of the receiver when `send` returns, and what this thread sends to anyone afterwards
+    /// cannot overtake it. (A thread that forwards the messages would break that.) In
+    /// multiprocess mode, the router of this process does it.
+    pub fn stamped<T, F>(&self, stamp: F, closed: Option<U>) -> GenericSender<T>
+    where
+        T: Serialize + for<'de> Deserialize<'de> + Send + 'static,
+        F: Fn(T) -> U + Send + Sync + 'static,
+    {
+        let target = StampedTarget {
+            sender: self.clone(),
+            closed,
+        };
+        if use_ipc() {
+            let (sender, receiver) =
+                ipc_channel::ipc::channel::<T>().expect("Could not create a stamped channel");
+            ROUTER.add_typed_route(
+                receiver,
+                Box::new(move |message| match message {
+                    Ok(message) => target.sender.send_or_warn(stamp(message)),
+                    Err(error) => log::warn!("Dropping a malformed message: {error}"),
+                }),
+            );
+            return GenericSender(GenericSenderVariants::Ipc(sender));
+        }
+        // Only behind a lock because some messages are not `Sync`.
+        let target = Mutex::new(target);
+        GenericSender(GenericSenderVariants::Stamped(Arc::new(move |message| {
+            let message = stamp(message);
+            target.lock().sender.send(message)
+        })))
+    }
+}
+
 impl<T: Serialize> MallocSizeOf for GenericSender<T> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match &self.0 {
             GenericSenderVariants::Ipc(ipc_sender) => ipc_sender.size_of(ops),
             GenericSenderVariants::Crossbeam(sender) => sender.size_of(ops),
+            GenericSenderVariants::Stamped(_) => 0,
         }
     }
 }
@@ -666,6 +756,22 @@ mod single_process_channel_tests {
         });
         let res = rx2.recv().expect("Receive of reply failed");
         assert_eq!(res, 42);
+    }
+
+    /// Each message is stamped and queued when `send` returns; the last copy says goodbye.
+    #[test]
+    fn stamped_sender() {
+        let (tx, rx) = new_generic_channel_crossbeam();
+        let stamped = tx.stamped(|number: u32| (7, number), Some((7, 0)));
+        let copy = stamped.clone();
+        stamped.send(1).unwrap();
+        tx.send((0, 2)).unwrap();
+        drop(stamped);
+        copy.send(3).unwrap();
+        drop(copy);
+        drop(tx);
+        let received: Vec<(u32, u32)> = std::iter::from_fn(|| rx.recv().ok()).collect();
+        assert_eq!(received, [(7, 1), (0, 2), (7, 3), (7, 0)]);
     }
 
     #[test]

@@ -100,9 +100,10 @@ use servo_config::opts::{self, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
 use servo_constellation_traits::{
     ContinuedNavigation, ContinuedResponse, LoadData, LoadOrigin, MovedNavigation,
-    NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation, ScreenshotReadinessResponse,
-    ScriptToConstellationChan, ScriptToConstellationMessage, ScrollStateUpdate, ServiceWorkerState,
-    StructuredSerializedData, TargetSnapshotParams, WindowSizeType,
+    NavigationHistoryBehavior, NavigationKey, PaintMetricEvent, RemoteFocusOperation,
+    ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
+    ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
+    WindowSizeType,
 };
 #[cfg(feature = "devtools")]
 use servo_constellation_traits::{
@@ -1803,6 +1804,8 @@ impl ScriptThread {
     }
 
     fn handle_msg_from_constellation(&self, cx: &mut JSContext, msg: ScriptThreadMessage) {
+        #[cfg(feature = "testbinding")]
+        crate::dom::testing::attacks::note_message(&msg);
         match msg {
             ScriptThreadMessage::UpdateServiceWorkerState {
                 pipeline_id,
@@ -1817,16 +1820,14 @@ impl ScriptThread {
             ScriptThreadMessage::NavigateIframe(
                 parent_pipeline_id,
                 browsing_context_id,
-                load_data,
+                navigation_key,
                 history_handling,
-                target_snapshot_params,
             ) => self.handle_navigate_iframe(
                 cx,
                 parent_pipeline_id,
                 browsing_context_id,
-                load_data,
+                navigation_key,
                 history_handling,
-                target_snapshot_params,
             ),
             ScriptThreadMessage::UnloadDocument(pipeline_id) => {
                 self.handle_unload_document(cx, pipeline_id)
@@ -2941,6 +2942,8 @@ impl ScriptThread {
     }
 
     pub(crate) fn spawn_pipeline(&self, cx: &mut JSContext, new_pipeline_info: NewPipelineInfo) {
+        #[cfg(feature = "testbinding")]
+        crate::dom::testing::attacks::note_pipeline(&new_pipeline_info);
         self.profile_event(
             ScriptThreadEventCategory::SpawnPipeline,
             Some(new_pipeline_info.new_pipeline_id),
@@ -3657,7 +3660,7 @@ impl ScriptThread {
             &incomplete.webview_state,
             incomplete.pipeline_id,
             final_url.clone(),
-            incomplete.parent_info.is_some(),
+            incomplete.parent_info,
             incomplete.viewport_details,
             incomplete.user_content_manager_id,
         );
@@ -4077,22 +4080,15 @@ impl ScriptThread {
         cx: &mut JSContext,
         parent_pipeline_id: PipelineId,
         browsing_context_id: BrowsingContextId,
-        load_data: LoadData,
+        navigation_key: NavigationKey,
         history_handling: NavigationHistoryBehavior,
-        target_snapshot_params: TargetSnapshotParams,
     ) {
         let iframe = self
             .documents
             .borrow()
             .find_iframe(parent_pipeline_id, browsing_context_id);
         if let Some(iframe) = iframe {
-            iframe.navigate_or_reload_child_browsing_context(
-                cx,
-                load_data,
-                history_handling,
-                ProcessingMode::NotFirstTime,
-                target_snapshot_params,
-            );
+            iframe.continue_navigation_of_child_document(cx, navigation_key, history_handling);
         }
     }
 
@@ -4880,7 +4876,7 @@ impl ScriptThread {
         webview_state: &WebViewState,
         new_pipeline_id: PipelineId,
         creation_url: ServoUrl,
-        is_nested_browsing_context: bool,
+        parent: Option<PipelineId>,
         viewport_details: ViewportDetails,
         user_content_manager_id: Option<UserContentManagerId>,
     ) -> RealmPrerequisites {
@@ -4898,10 +4894,12 @@ impl ScriptThread {
             })
             .unwrap_or_default();
 
+        // Web fonts are requested by the document.
+        let (resource_threads, _) = self.threads_for(new_pipeline_id, parent);
         let font_context = Arc::new(FontContext::new(
             self.system_font_service.clone(),
             self.paint_api.clone(),
-            self.resource_threads.clone(),
+            resource_threads,
         ));
 
         let font_resolver = Arc::new(SvgFontResolver::new(font_context.clone()));
@@ -4926,7 +4924,7 @@ impl ScriptThread {
             id: new_pipeline_id,
             webview_id: webview_state.id,
             url: creation_url,
-            is_iframe: is_nested_browsing_context,
+            is_iframe: parent.is_some(),
             script_chan: self.senders.constellation_sender.clone(),
             image_cache: image_cache.clone(),
             font_context,

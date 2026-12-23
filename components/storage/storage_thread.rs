@@ -40,6 +40,7 @@ fn new_storage_thread_group(
     let client_storage: ClientStorageThreadHandle =
         ClientStorageThreadFactory::new(storage_directory);
     let idb: GenericSender<IndexedDBThreadMsg> = IndexedDBThreadFactory::new(
+        client_storage.clone(),
         mem_profiler_chan.clone(),
         format!("indexedDB-reporter-{label}"),
     );
@@ -53,7 +54,8 @@ fn new_storage_thread_group(
         mem_profiler_chan,
         format!("storage-reporter-{label}"),
     );
-    let cache_storage: CacheStorageThreadHandle = CacheStorageThreadFactory::new();
+    let cache_storage: CacheStorageThreadHandle =
+        CacheStorageThreadFactory::new(client_storage.clone());
 
     StorageThreads::new(
         client_storage.into(),

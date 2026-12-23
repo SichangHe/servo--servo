@@ -122,7 +122,10 @@ pub enum WebStorageThreadMsg {
         site: Option<Host>,
     },
 
-    /// A message from a script event loop's own channel, stamped by its forwarder.
+    /// A message from a script event loop's own sender, stamped by it.
     /// Only checked data requests within the loop's grant are served.
     FromScript(ScriptEventLoopId, Box<WebStorageThreadMsg>),
+
+    /// The last sender of this script event loop is gone; its grant is forgotten.
+    ScopeClosed(ScriptEventLoopId),
 }

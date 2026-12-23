@@ -220,14 +220,17 @@ pub enum ScriptThreadMessage {
     SetDocumentActivity(PipelineId, DocumentActivity),
     /// Set whether to use less resources by running timers at a heavily limited rate.
     SetThrottled(PipelineId, bool),
-    /// Notifies script thread that a url should be loaded in this iframe.
+    /// Notifies script thread that the document in this iframe wants to navigate it. To go on,
+    /// send the key back in an [`IFrameLoad::Relayed`]. Where the navigation goes is not said,
+    /// because that document may be of another site.
     /// PipelineId is for the parent, BrowsingContextId is for the nested browsing context
+    ///
+    /// [`IFrameLoad::Relayed`]: servo_constellation_traits::IFrameLoad::Relayed
     NavigateIframe(
         PipelineId,
         BrowsingContextId,
-        LoadData,
+        NavigationKey,
         NavigationHistoryBehavior,
-        TargetSnapshotParams,
     ),
     /// Post a message to a given window.
     PostMessage {

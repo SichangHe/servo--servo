@@ -588,13 +588,23 @@ pub struct IFrameLoadInfo {
     pub name: Option<String>,
 }
 
+/// Who navigates an iframe.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum IFrameLoad {
+    /// The document that contains it.
+    Own(Box<LoadData>),
+    /// A document in it did, which may be of another site. The constellation has the
+    /// [`LoadData`], and only tells the event loop of the containing document this key.
+    Relayed(NavigationKey),
+}
+
 /// Specifies the information required to load a URL in an iframe.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct IFrameLoadInfoWithData {
     /// The information required to load an iframe.
     pub info: IFrameLoadInfo,
-    /// Load data containing the url to load
-    pub load_data: LoadData,
+    /// What to load.
+    pub load: IFrameLoad,
     /// The old pipeline ID for this iframe, if a page was previously loaded.
     pub old_pipeline_id: Option<PipelineId>,
     /// The initial viewport size for this iframe.

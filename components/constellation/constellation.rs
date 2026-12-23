@@ -165,34 +165,36 @@ use servo_config::{opts, pref};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
     ContinuedNavigation, ContinuedResponse, EmbedderToConstellationMessage, HistoryTraversalSource,
-    IFrameLoadInfo, IFrameLoadInfoWithData, IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg,
-    MovedNavigation, NavigationHistoryBehavior, NavigationKey, PaintMetricEvent, PortMessageTask,
-    PortTransferInfo, RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
-    ScriptToConstellationMessage, ScriptToConstellationSender, ScrollStateUpdate,
-    ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
-    SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
-    SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
-    UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
+    IFrameLoad, IFrameLoadInfo, IFrameLoadInfoWithData, IFrameSizeMsg, LoadData, LogEntry,
+    MessagePortMsg, MovedNavigation, NavigationHistoryBehavior, NavigationKey, PaintMetricEvent,
+    PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
+    ScreenshotReadinessResponse, ScriptToConstellationMessage, ScriptToConstellationSender,
+    ScrollStateUpdate, ServiceWorkerAlgorithm, ServiceWorkerManagerFactory,
+    ServiceWorkerManagerMsg, ServiceWorkerMsg, SessionHistoryTraversalRequest,
+    SharedWorkerClientMessage, SharedWorkerConnect, SharedWorkerManagerMessage,
+    StructuredSerializedData, TargetSnapshotParams, TraversalDirection, UserContentManagerAction,
+    WindowSizeType, WorkerAnimationFrameTick,
 };
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
-use storage_traits::StorageThreads;
 use storage_traits::cache_storage::CacheStorageThreadMessage;
 use storage_traits::client_storage::ClientStorageThreadMessage;
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
+use storage_traits::{StorageScope, StorageThreads};
 #[cfg(feature = "webgpu")]
 use webgpu::canvas_context::WebGpuExternalImageMap;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::{WebGPU, WebGPURequest};
 
 use super::embedder::ConstellationToEmbedderMsg;
-use crate::broadcastchannel::BroadcastChannels;
+use crate::broadcastchannel::{BroadcastChannels, BroadcastPartition};
 use crate::browsingcontext::{
     AllBrowsingContextsIterator, BrowsingContext, FullyActiveBrowsingContextsIterator,
     NewBrowsingContextInfo,
 };
 use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversalRequest};
 use crate::event_loop::EventLoop;
+use crate::known_load::KnownLoad;
 use crate::pipeline::Pipeline;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
@@ -200,10 +202,12 @@ use crate::sharedworker::{SharedWorkerManagerHost, SharedWorkerUnprivilegedConte
 
 mod script_messages;
 
-use script_messages::{ScriptMessageState, StampedScriptMessage, refuse_script_message};
+use script_messages::{
+    ScriptMessageState, StampedScriptMessage, reads_files, refuse_script_message,
+};
 
 struct PendingApprovalNavigation {
-    load_data: LoadData,
+    load_data: KnownLoad,
     history_behaviour: NavigationHistoryBehavior,
     target_snapshot_params: TargetSnapshotParams,
 }
@@ -264,13 +268,8 @@ struct PipelinePartition {
     site: Option<Host>,
 }
 
-/// Origin, private browsing, and with `site_isolation_split_event_loops_by_top_level` the
-/// partition of the document that connects.
-type SharedWorkerManagerKey = (
-    ImmutableOrigin,
-    bool,
-    Option<PartitionKey<Host, PipelineId>>,
-);
+/// Origin, private browsing, and the partition of the document that connects.
+type SharedWorkerManagerKey = (ImmutableOrigin, bool, PartitionKey<Host, PipelineId>);
 
 /// A browsing context group.
 ///
@@ -1004,22 +1003,42 @@ where
         None
     }
 
-    /// With split event loops, which partition a pipeline is in; an opaque one is its own.
-    fn split_partition_key(
-        &self,
-        pipeline_id: PipelineId,
-    ) -> Option<PartitionKey<Host, PipelineId>> {
-        if !self.split_event_loops {
-            return None;
-        }
+    /// Which partition a pipeline is in; an opaque one is its own.
+    fn partition_key(&self, pipeline_id: PipelineId) -> PartitionKey<Host, PipelineId> {
         match self.pipeline_partition(pipeline_id) {
             Some(PipelinePartition {
                 top_site: Some(top_site),
                 site: Some(site),
                 ..
-            }) => Some(PartitionKey::Site(top_site, site)),
-            _ => Some(PartitionKey::Opaque(pipeline_id)),
+            }) => PartitionKey::Site(top_site, site),
+            _ => PartitionKey::Opaque(pipeline_id),
         }
+    }
+
+    /// Where the broadcasts of a document or worker go. `sender` can be that of a shared or
+    /// service worker, which can outlive the document `source`.
+    fn broadcast_partition(
+        &self,
+        sender: ScriptEventLoopId,
+        source: PipelineId,
+    ) -> Option<BroadcastPartition> {
+        let shared_worker = self
+            .shared_worker_managers
+            .iter()
+            .find(|(_, (manager_id, ..))| *manager_id == sender);
+        if let Some(((_, is_private, partition), _)) = shared_worker {
+            return Some((*is_private, partition.clone()));
+        }
+        let service_worker = self
+            .sw_managers
+            .iter()
+            .find(|(_, (manager_id, ..))| *manager_id == sender);
+        if let Some((origin, _)) = service_worker {
+            let site = origin_registered_domain_name(origin)?;
+            return Some((false, PartitionKey::Site(site.clone(), site)));
+        }
+        let is_private = self.pipelines.get(&source)?.event_loop.is_private();
+        Some((is_private, self.partition_key(source)))
     }
 
     /// Fresh network and web storage channels for one pipeline, granted the partition
@@ -1035,6 +1054,7 @@ where
         webviews: &[WebViewId],
         top_site: Option<Host>,
         site: Option<Host>,
+        document: &KnownLoad,
     ) -> Option<(ResourceThreads, StorageThreads)> {
         if !event_loop.bind(is_private, top_site.clone(), site.clone()) {
             error!("{pipeline_id}: event loop belongs to another partition");
@@ -1057,7 +1077,15 @@ where
         } else {
             (&self.public_resource_threads, &self.public_storage_threads)
         };
-        resource_threads.grant_partition(scope, top_site.clone(), site.clone());
+        // Nothing is requested for a document that another one wrote.
+        let requested = document.author().is_none().then(|| document.url.clone());
+        resource_threads.grant_document(
+            scope,
+            top_site.clone(),
+            site.clone(),
+            requested,
+            reads_files(document),
+        );
         for webview in webviews {
             let grant = WebStorageThreadMsg::Grant {
                 event_loop: scope,
@@ -1071,7 +1099,11 @@ where
         }
         Some((
             resource_threads.scoped_to(scope),
-            storage_threads.scoped_to(scope),
+            storage_threads.scoped_to(StorageScope {
+                event_loop: scope,
+                top_site,
+                site,
+            }),
         ))
     }
 
@@ -1139,10 +1171,9 @@ where
     #[expect(clippy::too_many_arguments)]
     fn get_event_loop_for_new_pipeline(
         &self,
-        load_data: &LoadData,
+        load_data: &KnownLoad,
         sandboxed: bool,
         webview_id: WebViewId,
-        parent_pipeline_id: Option<PipelineId>,
         key: &Option<LoopKey<Host>>,
         is_private: bool,
         top_site: &Option<Host>,
@@ -1153,31 +1184,21 @@ where
             return None;
         }
 
-        // If this is an about:blank or about:srcdoc load, it must share the creator's
-        // event loop. This must match the logic in the ScriptThread when determining
-        // the proper origin.
-        if load_data.url.as_str() == "about:blank" || load_data.url.as_str() == "about:srcdoc" {
-            let source = parent_pipeline_id
-                .and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
-                .or_else(|| {
-                    load_data
-                        .creator_pipeline_id
-                        .and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
-                });
-            if let Some(source) = source &&
+        // A document that another one wrote (about:blank, about:srcdoc, the result of a
+        // `javascript:` URL) must share the event loop of its author. This must match the logic
+        // in the ScriptThread when determining the proper origin.
+        if let Some(author) = load_data.author() {
+            let author = author.pipeline_id.and_then(|id| self.pipelines.get(&id));
+            if let Some(source) = author &&
                 source.event_loop.admits(is_private, top_site, site)
             {
                 return Some(source.event_loop.clone());
             }
 
-            // This might happen if a new Pipeline is requested and in the meantime the parent
-            // Pipeline has shut down. In this case, just make a new ScriptThread.
-            if !self.split_event_loops {
-                return None;
-            }
-            // With split event loops, the creator can also be under another top-level site,
-            // e.g. a third-party iframe that navigates the top-level document to about:blank.
-            // The ScriptThread then gets the origin from the load data.
+            // The author may have shut down in the meantime. With split event loops, it can also
+            // be under another top-level site, e.g. a third-party iframe that navigates the
+            // top-level document to about:blank. Then use any event loop that may host its site.
+            // The ScriptThread gets the origin from the load data.
         }
 
         self.get_event_loop(key.as_ref()?, &webview_id)
@@ -1189,32 +1210,18 @@ where
     fn get_or_create_event_loop_for_new_pipeline(
         &mut self,
         webview_id: WebViewId,
-        parent_pipeline_id: Option<PipelineId>,
-        load_data: &LoadData,
+        load_data: &KnownLoad,
         sandboxed: bool,
         is_private: bool,
         top_site: &Option<Host>,
         site: &Option<Host>,
     ) -> Result<Rc<EventLoop>, SendError> {
-        let key_site = if sandboxed {
-            None
-        } else if self.split_event_loops {
-            // Unlike the URL's, this is also set for about:blank and about:srcdoc.
-            site.clone()
-        } else {
-            registered_domain_name(&load_data.url)
-        };
-        let key = loop_key(self.split_event_loops, top_site.clone(), key_site);
+        // The granted site, not that of the URL: the author of a document is not who the URL
+        // says if it was sandboxed.
+        let key = loop_key(self.split_event_loops, top_site.clone(), site.clone());
 
         if let Some(event_loop) = self.get_event_loop_for_new_pipeline(
-            load_data,
-            sandboxed,
-            webview_id,
-            parent_pipeline_id,
-            &key,
-            is_private,
-            top_site,
-            site,
+            load_data, sandboxed, webview_id, &key, is_private, top_site, site,
         ) {
             return Ok(event_loop);
         }
@@ -1240,9 +1247,9 @@ where
         // here, because it will be send on an ipc channel,
         // and ipc channels take onership of their data.
         // https://github.com/servo/ipc-channel/issues/138
-        load_data: LoadData,
+        mut load_data: KnownLoad,
         is_private: bool,
-        target_snapshot_params: TargetSnapshotParams,
+        mut target_snapshot_params: TargetSnapshotParams,
         name: Option<String>,
         continued_navigation: Option<(DocumentSite<Host>, ContinuedNavigation)>,
     ) {
@@ -1266,19 +1273,15 @@ where
             .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
         let (document_site, continued_navigation) = match continued_navigation {
             Some((document_site, navigation)) => (document_site, Some(navigation)),
-            None => {
-                // Same origin as the creator, so same site (as in event loop selection).
-                let inherits = matches!(load_data.url.as_str(), "about:blank" | "about:srcdoc");
-                let creator = parent_pipeline_id
-                    .or(load_data.creator_pipeline_id)
-                    .filter(|_| inherits);
-                let creator_site =
-                    creator.and_then(|creator| self.pipeline_partition(creator)?.site);
-                let url_site = registered_domain_name(&load_data.url);
-                let site = DocumentSite::new(sandboxed, inherits, creator_site, url_site);
-                (site, None)
-            },
+            None => (load_data.document_site(sandboxed), None),
         };
+        // E.g. the result of a `javascript:` URL in a document that its server sandboxed.
+        let sandboxed = sandboxed || document_site.is_opaque_for_its_url();
+        if sandboxed {
+            target_snapshot_params.sandboxing_flags |=
+                SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG;
+        }
+        load_data.target_snapshot_params = target_snapshot_params;
         let site = document_site.granted().cloned();
         let top_site = match parent_pipeline_id {
             None => site.clone(),
@@ -1287,13 +1290,7 @@ where
                 .and_then(|partition| partition.top_site),
         };
         let event_loop = match self.get_or_create_event_loop_for_new_pipeline(
-            webview_id,
-            parent_pipeline_id,
-            &load_data,
-            sandboxed,
-            is_private,
-            &top_site,
-            &site,
+            webview_id, &load_data, sandboxed, is_private, &top_site, &site,
         ) {
             Ok(event_loop) => event_loop,
             Err(error) => return self.handle_send_error(new_pipeline_id, error),
@@ -1310,6 +1307,7 @@ where
             &[webview_id],
             top_site,
             site,
+            &load_data,
         ) else {
             // Not reached: the loop is new or was just asked whether it admits the partition.
             return;
@@ -1335,7 +1333,7 @@ where
             new_pipeline_id,
             browsing_context_id,
             opener,
-            load_data,
+            load_data: LoadData::clone(&load_data),
             viewport_details: initial_viewport_details,
             user_content_manager_id,
             target_snapshot_params,
@@ -1350,6 +1348,7 @@ where
             event_loop,
             self,
             webview_hidden,
+            load_data,
             document_site,
         ) {
             Ok(pipeline) => pipeline,
@@ -1680,7 +1679,9 @@ where
             // If there is already a pending page (self.pending_changes), it will not be overridden;
             // However, if the id is not encompassed by another change, it will be.
             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
-                let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
+                let mut load_data = KnownLoad::from_embedder(
+                    LoadData::new_for_new_unrelated_webview(url_request.url),
+                );
 
                 if !url_request.headers.is_empty() {
                     load_data.headers.extend(url_request.headers);
@@ -1743,6 +1744,8 @@ where
                 pipeline_ids,
             ) => self.handle_no_longer_waiting_on_asynchronous_image_updates(pipeline_ids),
             EmbedderToConstellationMessage::WebDriverCommand(command) => {
+                // It chooses files through the script thread.
+                net_traits::filemanager_thread::accept_paths_from_scripts();
                 self.handle_webdriver_msg(command);
             },
             EmbedderToConstellationMessage::Reload(webview_id) => {
@@ -2037,8 +2040,14 @@ where
                 response_sender,
                 _,
             ) => {
-                self.broadcast_channels
-                    .new_broadcast_channel_router(router_id, response_sender);
+                let Some(partition) = self.broadcast_partition(sender, source_pipeline_id) else {
+                    return warn!("{source_pipeline_id}: BroadcastChannel router after closure");
+                };
+                self.broadcast_channels.new_broadcast_channel_router(
+                    router_id,
+                    response_sender,
+                    partition,
+                );
             },
             ScriptToConstellationMessage::NewBroadcastChannelNameInRouter(
                 router_id,
@@ -2114,8 +2123,15 @@ where
             ScriptToConstellationMessage::LoadUrl(
                 load_data,
                 history_handling,
-                target_snapshot_params,
+                mut target_snapshot_params,
             ) => {
+                if let Some(webview) = self.webviews.get(&webview_id) {
+                    target_snapshot_params.sandboxing_flags |= webview.popup_sandboxing_flags;
+                }
+                let Some(load_data) = self.known_load_from_document(source_pipeline_id, load_data)
+                else {
+                    return warn!("{source_pipeline_id}: Navigation after closure");
+                };
                 self.schedule_navigation(
                     webview_id,
                     source_pipeline_id,
@@ -2478,17 +2494,11 @@ where
         pipeline_id: &PipelineId,
         origin: &ImmutableOrigin,
     ) -> Result<(), ()> {
-        let pipeline_origin = match self.pipelines.get(pipeline_id) {
-            Some(pipeline) => pipeline.load_data.url.origin(),
-            None => {
-                warn!("Received message from closed or unknown pipeline.");
-                return Err(());
-            },
-        };
-        if &pipeline_origin == origin {
-            return Ok(());
+        // Not that of the URL: the document can be sandboxed, or `about:blank`.
+        match self.pipeline_origin(*pipeline_id) {
+            Some(pipeline_origin) if &pipeline_origin == origin => Ok(()),
+            _ => Err(()),
         }
-        Err(())
     }
 
     fn reject_shared_worker_connection(&mut self, request: SharedWorkerConnect) {
@@ -2522,26 +2532,21 @@ where
         }
         let origin = request.creation.init.origin.clone();
         let is_private = pipeline.event_loop.is_private();
-        let partition = self.split_partition_key(pipeline_id);
+        let partition = self.partition_key(pipeline_id);
         let key = (origin.clone(), is_private, partition.clone());
         let resource_threads = if is_private {
             self.private_resource_threads.clone()
         } else {
             self.public_resource_threads.clone()
         };
-        // Shared workers get their own partitioned channel, granted the site of their origin, or
-        // with split event loops the partition of the document that connects.
+        // Shared workers get their own partitioned channels, granted the partition of the document
+        // that connects.
         let worker_loop = ScriptEventLoopId::new();
-        match partition {
-            None => resource_threads
-                .grant_event_loop(worker_loop, origin_registered_domain_name(&origin)),
-            Some(PartitionKey::Site(top_site, site)) => {
-                resource_threads.grant_partition(worker_loop, Some(top_site), Some(site))
-            },
-            Some(PartitionKey::Opaque(_)) => {
-                resource_threads.grant_partition(worker_loop, None, None)
-            },
-        }
+        let (top_site, site) = match partition {
+            PartitionKey::Site(top_site, site) => (Some(top_site), Some(site)),
+            PartitionKey::Opaque(_) => (None, None),
+        };
+        resource_threads.grant_partition(worker_loop, top_site.clone(), site.clone());
         let resource_threads = resource_threads.scoped_to(worker_loop);
         request.creation.init.resource_threads = resource_threads.clone();
         request.creation.init.storage_threads = if is_private {
@@ -2549,7 +2554,11 @@ where
         } else {
             &self.public_storage_threads
         }
-        .scoped_to(ScriptEventLoopId::new());
+        .scoped_to(StorageScope {
+            event_loop: worker_loop,
+            top_site,
+            site,
+        });
         request.creation.init.pipeline_id = pipeline_id;
         request.creation.init.online = self.online;
         request.creation.webview_id = webview_id;
@@ -3152,9 +3161,14 @@ where
             },
         };
 
+        // There is only one service worker manager for an origin, with public storage and network
+        // state, so documents in private browsing have none.
         if self
-            .check_origin_against_pipeline(&pipeline_id, &origin)
-            .is_err()
+            .pipelines
+            .get(&pipeline_id)
+            .is_none_or(|pipeline| pipeline.event_loop.is_private()) ||
+            self.check_origin_against_pipeline(&pipeline_id, &origin)
+                .is_err()
         {
             warn!(
                 "Attempt to schedule a serviceworker job from an origin not matching the origin of the job."
@@ -3251,7 +3265,7 @@ where
             return;
         };
 
-        if source_pipeline.url.origin() != origin {
+        if self.pipeline_origin(pipeline_id).as_ref() != Some(&origin) {
             return warn!(
                 "Attempt to broadcast storage event from an origin not matching the source pipeline origin."
             );
@@ -3266,14 +3280,18 @@ where
         }
         .iter()
         .filter_map(|interested_id| self.pipelines.get(interested_id));
-        let partition = self.split_partition_key(pipeline_id);
+        let partition = self.partition_key(pipeline_id);
 
         for pipeline in interested {
-            if pipeline.id == pipeline_id || pipeline.url.origin() != origin {
+            if pipeline.id == pipeline_id ||
+                self.pipeline_origin(pipeline.id).as_ref() != Some(&origin)
+            {
                 continue;
             }
-            // With split event loops, do not tell a loop about another partition's storage.
-            if self.split_partition_key(pipeline.id) != partition {
+            // Do not tell anyone about another partition's storage.
+            if self.partition_key(pipeline.id) != partition ||
+                pipeline.event_loop.is_private() != source_pipeline.event_loop.is_private()
+            {
                 continue;
             }
 
@@ -3773,16 +3791,14 @@ where
         warn!("creating replacement pipeline for crash page");
 
         let new_pipeline_id = PipelineId::new();
-        let new_load_data = LoadData {
-            crash: Some(
-                backtrace
-                    .clone()
-                    .map(|backtrace| format!("{reason}\n{backtrace}"))
-                    .unwrap_or_else(|| reason.clone()),
-            ),
-            creation_sandboxing_flag_set: SandboxingFlagSet::all(),
-            ..old_load_data.clone()
-        };
+        let mut new_load_data = old_load_data.clone();
+        new_load_data.crash = Some(
+            backtrace
+                .clone()
+                .map(|backtrace| format!("{reason}\n{backtrace}"))
+                .unwrap_or_else(|| reason.clone()),
+        );
+        new_load_data.creation_sandboxing_flag_set = SandboxingFlagSet::all();
 
         let is_private = false;
         self.new_pipeline(
@@ -4029,7 +4045,7 @@ where
     ) {
         let pipeline_id = PipelineId::new();
         let browsing_context_id = BrowsingContextId::from(webview_id);
-        let load_data = LoadData::new_for_new_unrelated_webview(url);
+        let load_data = KnownLoad::from_embedder(LoadData::new_for_new_unrelated_webview(url));
         let is_private = false;
 
         // Register this new top-level browsing context id as a webview and set
@@ -4195,10 +4211,28 @@ where
             new_pipeline_id,
             is_private,
             mut history_handling,
-            target_snapshot_params,
+            mut target_snapshot_params,
             name,
             ..
         } = load_info.info;
+
+        let load_data = match load_info.load {
+            IFrameLoad::Own(load_data) => {
+                self.known_load_for_child(parent_pipeline_id, load_info.old_pipeline_id, *load_data)
+            },
+            IFrameLoad::Relayed(key) => {
+                self.take_relayed_navigation(browsing_context_id, key)
+                    .map(|navigation| {
+                        // Both the iframe element and the document in it can sandbox it.
+                        target_snapshot_params.sandboxing_flags |=
+                            navigation.target_snapshot_params.sandboxing_flags;
+                        navigation.load_data
+                    })
+            },
+        };
+        let Some(load_data) = load_data else {
+            return warn!("{browsing_context_id}: Unknown navigation of iframe");
+        };
 
         // If no url is specified, reload.
         let old_pipeline = load_info
@@ -4265,7 +4299,7 @@ where
             Some(parent_pipeline_id),
             None,
             browsing_context_size,
-            load_info.load_data,
+            load_data,
             is_private,
             target_snapshot_params,
             name,
@@ -4334,13 +4368,14 @@ where
             };
 
         // The document uses the channels of its parent (see `ScriptThread::threads_for`).
-        let parent_site = self
-            .pipeline_partition(parent_pipeline_id)
-            .and_then(|partition| partition.site);
-        let document_site = DocumentSite::new(false, true, parent_site, None);
-        if !document_site.admits_url(&registered_domain_name(&load_info.load_data.url)) {
+        let load_data = match load_info.load {
+            IFrameLoad::Own(load_data) => self.known_blank_load(parent_pipeline_id, *load_data),
+            IFrameLoad::Relayed(_) => None,
+        };
+        let Some(load_data) = load_data else {
             return error!("{parent_pipeline_id}: New iframe is not about:blank");
-        }
+        };
+        let document_site = load_data.document_site(false);
 
         let webview_hidden = self
             .webviews
@@ -4363,7 +4398,7 @@ where
             script_sender,
             self.paint_proxy.clone(),
             webview_hidden,
-            load_info.load_data,
+            load_data,
             document_site,
         );
 
@@ -4407,12 +4442,14 @@ where
         let site = self
             .pipeline_partition(opener_pipeline_id)
             .and_then(|partition| partition.site);
-        let document_site = DocumentSite::new(false, true, site.clone(), None);
-        if !document_site.admits_url(&registered_domain_name(&load_data.url)) {
+        let Some(mut load_data) = self.known_blank_load(opener_pipeline_id, load_data) else {
             error!("{opener_pipeline_id}: New auxiliary WebView is not about:blank");
             let _ = response_sender.send(None);
             return;
-        }
+        };
+        let popup_sandboxing_flags = self.sandboxing_flags_of_popup(opener_pipeline_id, &load_data);
+        load_data.target_snapshot_params.sandboxing_flags = popup_sandboxing_flags;
+        let document_site = load_data.document_site(false);
         if let Some(opener) = self.pipelines.get(&opener_pipeline_id) &&
             !opener
                 .event_loop
@@ -4491,7 +4528,7 @@ where
             // hide it with an explicit call to `WebView::hide()` in which case a
             // followup message will arrive to the Constellation to hide it.
             false, /* hidden */
-            load_data,
+            load_data.clone(),
             document_site,
         );
         self.grant_net_partition(&script_sender, None);
@@ -4512,6 +4549,7 @@ where
                 &[opener_webview_id, new_webview_id],
                 site.clone(),
                 site,
+                &load_data,
             )
         };
         let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
@@ -4530,6 +4568,8 @@ where
             new_browsing_context_id,
             user_content_manager_id,
         );
+
+        new_webview.popup_sandboxing_flags = popup_sandboxing_flags;
 
         // Inherit the opener's theme, which is also what script does. This
         // ensures that the two states are in sync.
@@ -4856,7 +4896,7 @@ where
         &mut self,
         webview_id: WebViewId,
         source_id: PipelineId,
-        load_data: LoadData,
+        load_data: KnownLoad,
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
     ) {
@@ -4886,7 +4926,7 @@ where
                 ConstellationToEmbedderMsg::AllowNavigationRequest(
                     webview_id,
                     source_id,
-                    load_data.url,
+                    load_data.url.clone(),
                 ),
             );
         }
@@ -4950,7 +4990,7 @@ where
         &mut self,
         webview_id: WebViewId,
         source_id: PipelineId,
-        mut load_data: LoadData,
+        mut load_data: KnownLoad,
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
     ) -> Option<PipelineId> {
@@ -5018,13 +5058,16 @@ where
             Some(parent_pipeline_id) => {
                 // Find the script thread for the pipeline containing the iframe
                 // and issue an iframe load through there.
-                self.note_relayed_navigation(browsing_context_id, &load_data);
+                let key = self.add_relayed_navigation(
+                    browsing_context_id,
+                    load_data,
+                    target_snapshot_params,
+                );
                 let msg = ScriptThreadMessage::NavigateIframe(
                     parent_pipeline_id,
                     browsing_context_id,
-                    load_data,
+                    key,
                     history_handling,
-                    target_snapshot_params,
                 );
                 let result = match self.pipelines.get(&parent_pipeline_id) {
                     Some(parent_pipeline) => parent_pipeline.event_loop.send(msg),
@@ -5722,10 +5765,7 @@ where
                     viewport_details,
                     load_data.clone(),
                     is_private,
-                    // TODO(jdm): We need to store the original target snapshot params
-                    // with the pipeline when it's created, so we can support reloading
-                    // a discarded document properly.
-                    TargetSnapshotParams::default(),
+                    load_data.target_snapshot_params,
                     None,
                     None,
                 );
@@ -5983,6 +6023,14 @@ where
             maybe_browsing_context = browsing_context
                 .parent_pipeline_id
                 .and_then(browsing_context_for_pipeline);
+        }
+        // Step 8.1: If the targetOrigin argument is not a single literal U+002A ASTERISK character
+        // (*) and targetWindow's associated Document's origin is not same origin with targetOrigin,
+        // then return.
+        // Note: the event loop of the target checks this too, but if it is of another origin, it
+        // must not get the message in the first place.
+        if origin.is_some() && self.pipeline_origin(pipeline_id) != origin {
+            return debug!("{pipeline_id}: PostMessage to another origin than intended");
         }
         if let Some(target) = self.pipelines.get(&pipeline_id) {
             self.deliver_message(target.event_loop.id(), &data);
@@ -7036,9 +7084,9 @@ where
         debug!("{}: Closed browsing context children", browsing_context_id);
     }
 
-    /// Returns the [LoadData] associated with the given pipeline if it exists,
+    /// Returns the [KnownLoad] associated with the given pipeline if it exists,
     /// containing the most recent URL associated with the given pipeline.
-    fn refresh_load_data(&self, pipeline_id: PipelineId) -> Option<LoadData> {
+    fn refresh_load_data(&self, pipeline_id: PipelineId) -> Option<KnownLoad> {
         self.pipelines.get(&pipeline_id).map(|pipeline| {
             let mut load_data = pipeline.load_data.clone();
             load_data.url = pipeline.url.clone();

@@ -119,7 +119,7 @@ pub(crate) fn create_a_new_browsing_context_and_document(
             details.webview_state,
             details.new_pipeline_id,
             about_blank.clone(),
-            details.parent_info.is_some(),
+            details.parent_info,
             details.viewport_details,
             details.user_content_manager_id,
         );

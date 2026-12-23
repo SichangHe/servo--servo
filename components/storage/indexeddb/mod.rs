@@ -23,7 +23,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender, ReceiveError};
 use servo_base::threadpool::ThreadPool;
 use servo_url::origin::ImmutableOrigin;
-use storage_traits::client_storage::StorageProxyMap;
+use storage_traits::client_storage::{
+    ClientStorageThreadHandle, StorageIdentifier, StorageProxyMap, StorageType,
+};
 use storage_traits::indexeddb::{
     AsyncOperation, BackendError, BackendResult, ConnectionMsg, CreateObjectResult, DatabaseInfo,
     DbResult, IndexedDBIndex, IndexedDBObjectStore, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath,
@@ -32,14 +34,21 @@ use storage_traits::indexeddb::{
 use uuid::Uuid;
 
 use crate::indexeddb::engines::{KvsEngine, KvsOperation, KvsTransaction, SqliteEngine};
+use crate::partition::admit_indexeddb;
 use crate::shared::is_sqlite_disk_full_error;
 
 pub trait IndexedDBThreadFactory {
-    fn new(mem_profiler_chan: MemProfilerChan, reporter_name: String) -> Self;
+    /// `client_storage` is the unscoped handle.
+    fn new(
+        client_storage: ClientStorageThreadHandle,
+        mem_profiler_chan: MemProfilerChan,
+        reporter_name: String,
+    ) -> Self;
 }
 
 impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
     fn new(
+        client_storage: ClientStorageThreadHandle,
         mem_profiler_chan: MemProfilerChan,
         reporter_name: String,
     ) -> GenericSender<IndexedDBThreadMsg> {
@@ -52,7 +61,7 @@ impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
             .name("IndexedDBManager".to_owned())
             .spawn(move || {
                 mem_profiler_chan.run_with_memory_reporting(
-                    || IndexedDBManager::new(port, manager_sender).start(),
+                    || IndexedDBPartitions::new(port, manager_sender, client_storage).start(),
                     reporter_name,
                     chan2,
                     IndexedDBThreadMsg::CollectMemoryReport,
@@ -1055,45 +1064,44 @@ struct Connection {
     sender: GenericCallback<ConnectionMsg>,
 }
 
-struct IndexedDBManager {
+/// All databases. A manager only has those of one partition, so whatever a message names, it
+/// cannot get at the databases of another one.
+struct IndexedDBPartitions {
     port: GenericReceiver<IndexedDBThreadMsg>,
-    manager_sender: GenericSender<IndexedDBThreadMsg>,
-    databases: HashMap<IndexedDBDescription, IndexedDBEnvironment<SqliteEngine>>,
-    thread_pool: Arc<ThreadPool>,
-
-    /// A global counter to produce unique transaction ids.
-    /// TODO: remove once db connections lifecyle is managed.
-    /// A global counter is only necessary because of how deleting a db currently
-    /// does not wait for connection to close and transactions to finish.
-    serial_number_counter: u64,
-
-    /// <https://w3c.github.io/IndexedDB/#connection-queue>
-    connection_queues: HashMap<IndexedDBDescription, VecDeque<OpenRequest>>,
-
-    /// <https://w3c.github.io/IndexedDB/#connection>
-    connections: HashMap<IndexedDBDescription, HashMap<Uuid, Connection>>,
+    sender: GenericSender<IndexedDBThreadMsg>,
+    client_storage: ClientStorageThreadHandle,
+    /// By the top-level part of the partition; the origin is part of the
+    /// [`IndexedDBDescription`]s of each manager.
+    managers: HashMap<Option<String>, IndexedDBManager>,
 }
 
-impl IndexedDBManager {
+impl IndexedDBPartitions {
     fn new(
         port: GenericReceiver<IndexedDBThreadMsg>,
-        manager_sender: GenericSender<IndexedDBThreadMsg>,
-    ) -> IndexedDBManager {
-        debug!("New indexedDBManager");
-
-        IndexedDBManager {
+        sender: GenericSender<IndexedDBThreadMsg>,
+        client_storage: ClientStorageThreadHandle,
+    ) -> Self {
+        Self {
             port,
-            manager_sender,
-            databases: HashMap::new(),
-            thread_pool: ThreadPool::global(),
-            serial_number_counter: 0,
-            connection_queues: Default::default(),
-            connections: Default::default(),
+            sender,
+            client_storage,
+            managers: Default::default(),
         }
     }
-}
 
-impl IndexedDBManager {
+    fn manager(&mut self, top: Option<String>) -> &mut IndexedDBManager {
+        self.managers.entry(top).or_insert_with_key(|top| {
+            let partition = top.clone();
+            let manager_sender = self.sender.stamped(
+                move |message| {
+                    IndexedDBThreadMsg::InPartition(partition.clone(), Box::new(message))
+                },
+                None,
+            );
+            IndexedDBManager::new(manager_sender, self.client_storage.clone(), top.clone())
+        })
+    }
+
     fn start(&mut self) {
         loop {
             // FIXME:(arihant2math) No message *most likely* means that
@@ -1113,6 +1121,98 @@ impl IndexedDBManager {
                 IndexedDBThreadMsg::Sync(SyncOperation::Exit(sender)) => {
                     let _ = sender.send(());
                     break;
+                },
+                IndexedDBThreadMsg::CollectMemoryReport(sender) => {
+                    let reports = self
+                        .managers
+                        .values()
+                        .flat_map(IndexedDBManager::collect_memory_reports)
+                        .collect();
+                    sender.send(ProcessReports::new(reports));
+                },
+                IndexedDBThreadMsg::FromScript(scope, message) => {
+                    if let Some(top) = admit_indexeddb(&scope, &message) {
+                        self.manager(top).handle_message(*message);
+                    }
+                },
+                IndexedDBThreadMsg::InPartition(top, message) => {
+                    self.manager(top).handle_message(*message);
+                },
+                message => self.manager(None).handle_message(message),
+            }
+        }
+    }
+}
+
+struct IndexedDBManager {
+    manager_sender: GenericSender<IndexedDBThreadMsg>,
+    client_storage: ClientStorageThreadHandle,
+    /// The top-level part of the partition.
+    top: Option<String>,
+    databases: HashMap<IndexedDBDescription, IndexedDBEnvironment<SqliteEngine>>,
+    thread_pool: Arc<ThreadPool>,
+
+    /// A global counter to produce unique transaction ids.
+    /// TODO: remove once db connections lifecyle is managed.
+    /// A global counter is only necessary because of how deleting a db currently
+    /// does not wait for connection to close and transactions to finish.
+    serial_number_counter: u64,
+
+    /// <https://w3c.github.io/IndexedDB/#connection-queue>
+    connection_queues: HashMap<IndexedDBDescription, VecDeque<OpenRequest>>,
+
+    /// <https://w3c.github.io/IndexedDB/#connection>
+    connections: HashMap<IndexedDBDescription, HashMap<Uuid, Connection>>,
+}
+
+impl IndexedDBManager {
+    fn new(
+        manager_sender: GenericSender<IndexedDBThreadMsg>,
+        client_storage: ClientStorageThreadHandle,
+        top: Option<String>,
+    ) -> IndexedDBManager {
+        debug!("New indexedDBManager");
+
+        IndexedDBManager {
+            manager_sender,
+            client_storage,
+            top,
+            databases: HashMap::new(),
+            thread_pool: ThreadPool::global(),
+            serial_number_counter: 0,
+            connection_queues: Default::default(),
+            connections: Default::default(),
+        }
+    }
+}
+
+impl IndexedDBManager {
+    /// <https://storage.spec.whatwg.org/#obtain-a-local-storage-bottle-map>
+    fn obtain_a_local_storage_bottle_map(
+        &self,
+        origin: &ImmutableOrigin,
+    ) -> Result<StorageProxyMap, BackendError> {
+        self.client_storage
+            .obtain_a_partitioned_storage_bottle_map(
+                StorageType::Local,
+                None,
+                StorageIdentifier::IndexedDB,
+                self.top.clone(),
+                origin.clone(),
+            )
+            .recv()
+            .map_err(|error| error.to_string())
+            .flatten()
+            .map_err(BackendError::DbErr)
+    }
+
+    fn handle_message(&mut self, message: IndexedDBThreadMsg) {
+        {
+            match message {
+                IndexedDBThreadMsg::CollectMemoryReport(..) |
+                IndexedDBThreadMsg::FromScript(..) |
+                IndexedDBThreadMsg::InPartition(..) => {
+                    warn!("Unexpected nested IndexedDB message");
                 },
                 IndexedDBThreadMsg::Sync(operation) => {
                     self.handle_sync_operation(operation);
@@ -1173,10 +1273,6 @@ impl IndexedDBManager {
                             txn,
                         });
                     }
-                },
-                IndexedDBThreadMsg::CollectMemoryReport(sender) => {
-                    let reports = self.collect_memory_reports();
-                    sender.send(ProcessReports::new(reports));
                 },
                 IndexedDBThreadMsg::AsyncSchemaOperation {
                     origin,
@@ -2293,17 +2389,43 @@ impl IndexedDBManager {
             SyncOperation::CloseDatabase(origin, id, db_name) => {
                 self.close_database(origin, id, db_name);
             },
-            SyncOperation::OpenDatabase(sender, origin, db_name, version, id, proxy_map) => {
+            SyncOperation::OpenDatabase(sender, origin, db_name, version, id) => {
+                let proxy_map = match self.obtain_a_local_storage_bottle_map(&origin) {
+                    Ok(proxy_map) => proxy_map,
+                    Err(error) => {
+                        let error = ConnectionMsg::DatabaseError {
+                            id,
+                            name: db_name,
+                            error,
+                        };
+                        if sender.send(error).is_err() {
+                            debug!("Script went away before opening a database.");
+                        }
+                        return;
+                    },
+                };
                 self.open_a_database_connection(sender, origin, db_name, version, id, proxy_map);
             },
             SyncOperation::AbortPendingUpgrades {
                 pending_upgrades,
                 origin,
-                proxy_map,
             } => {
+                let Ok(proxy_map) = self.obtain_a_local_storage_bottle_map(&origin) else {
+                    // Then there is no upgrade either.
+                    return;
+                };
                 self.abort_pending_upgrades(pending_upgrades, origin, proxy_map);
             },
-            SyncOperation::DeleteDatabase(callback, origin, db_name, proxy_map, id) => {
+            SyncOperation::DeleteDatabase(callback, origin, db_name, id) => {
+                let proxy_map = match self.obtain_a_local_storage_bottle_map(&origin) {
+                    Ok(proxy_map) => proxy_map,
+                    Err(error) => {
+                        if callback.send(Err(error)).is_err() {
+                            debug!("Script went away before deleting a database.");
+                        }
+                        return;
+                    },
+                };
                 let idb_description = IndexedDBDescription {
                     origin,
                     name: db_name,
