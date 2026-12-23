@@ -1494,13 +1494,16 @@ fn canvases_of_other_sites(split: bool) {
     } else {
         eprintln!("No WebGL here, so that part is not tested");
     }
+    let mut failures = Vec::new();
     for kind in kinds {
         let attack = browser.attack(kind, "b.test/", "");
         let own = browser.eval(page, &attack);
         assert!(own.contains(green), "{kind} does not work: {own}");
-        let read = browser.eval_in(page, "frames[0]", &attack);
-        assert!(!read.contains(green), "{kind}: {read}");
+        if browser.eval_in(page, "frames[0]", &attack).contains(green) {
+            failures.push(kind);
+        }
     }
+    assert!(failures.is_empty(), "read by another site: {failures:?}");
     browser.finish();
 }
 
@@ -1531,8 +1534,12 @@ fn display_of_other_sites(split: bool) {
         page.take_screenshot(None, move |image| {
             *callback_result.borrow_mut() = Some(image.expect("no screenshot").into_raw());
         });
-        browser.wait_for("screenshot", || result.borrow().is_some());
-        result.take().unwrap()
+        let start = Instant::now();
+        browser
+            .servo_test
+            .spin(|| result.borrow().is_none() && start.elapsed() < Duration::from_secs(10));
+        // A document without a display list has none.
+        result.take().unwrap_or_default()
     };
     let count = |image: &[u8], color: [u8; 4]| {
         image
