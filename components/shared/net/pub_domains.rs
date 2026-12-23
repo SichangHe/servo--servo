@@ -199,11 +199,16 @@ pub fn is_same_site(site_a: &ImmutableOrigin, site_b: &ImmutableOrigin) -> bool 
 /// Returns the registered suffix for the host name if it is a domain.
 /// Leaves the host name alone if it is an IP address.
 pub fn registered_domain_name(url: &ServoUrl) -> Option<Host> {
-    match url.origin() {
+    origin_registered_domain_name(&url.origin())
+}
+
+/// The key the constellation groups event loops by: registrable domain or IP, `None` if opaque.
+pub fn origin_registered_domain_name(origin: &ImmutableOrigin) -> Option<Host> {
+    match origin {
         ImmutableOrigin::Tuple(_, Host::Domain(domain), _) => {
             Some(Host::Domain(String::from(reg_suffix(&domain))))
         },
-        ImmutableOrigin::Tuple(_, ip, _) => Some(ip),
+        ImmutableOrigin::Tuple(_, ip, _) => Some(ip.clone()),
         ImmutableOrigin::Opaque(_) => None,
     }
 }

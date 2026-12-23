@@ -67,6 +67,7 @@ use crate::filemanager_thread::FileManager;
 use crate::hsts::{self, HstsList};
 use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
+use crate::partition::PartitionGroup;
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
 use crate::websocket_loader::create_handshake_request;
@@ -268,11 +269,24 @@ impl ResourceChannelManager {
     ) {
         let (public_http_state, private_http_state) = create_http_states(
             self.storage_directory.clone(),
-            cache_directory,
+            cache_directory.clone(),
             self.ca_certificates.clone(),
             self.ignore_certificate_errors,
-            embedder_proxy,
+            embedder_proxy.clone(),
         );
+        let new_group = |base: &Arc<HttpState>, private| {
+            PartitionGroup::new(
+                base.clone(),
+                private,
+                self.storage_directory.clone(),
+                cache_directory.clone(),
+                self.ca_certificates.clone(),
+                self.ignore_certificate_errors,
+                embedder_proxy.clone(),
+            )
+        };
+        let mut public_group = new_group(&public_http_state, false);
+        let mut private_group = new_group(&private_http_state, true);
 
         let mut rx_set = GenericReceiverSet::new();
         let private_id = rx_set.add(private_receiver);
@@ -329,12 +343,39 @@ impl ResourceChannelManager {
                             }
                         } else {
                             let group = if id == private_id {
-                                &private_http_state
+                                &mut private_group
                             } else {
                                 assert_eq!(id, public_id);
-                                &public_http_state
+                                &mut public_group
                             };
-                            if !self.process_msg(msg, group, Arc::clone(&protocols)) {
+                            // The event loop is known from the channel the message came
+                            // through; the partition from the constellation's grant.
+                            let (msg, state) = match msg {
+                                CoreResourceMsg::FromScript(event_loop, inner) => {
+                                    match group.route(event_loop, &inner) {
+                                        Some(state) => (*inner, state),
+                                        None => {
+                                            log::warn!(
+                                                "Dropped net message from event loop {event_loop:?}"
+                                            );
+                                            continue;
+                                        },
+                                    }
+                                },
+                                msg => match group.trusted(msg) {
+                                    Some(msg) => (msg, group.base.clone()),
+                                    None => continue,
+                                },
+                            };
+                            if let CoreResourceMsg::StoreCacheToDisk(_) = msg {
+                                for partition in group.all_states() {
+                                    let partition = partition.clone();
+                                    spawn_task(async move {
+                                        partition.http_cache.drain_to_disk().await;
+                                    });
+                                }
+                            }
+                            if !self.process_msg(msg, &state, Arc::clone(&protocols)) {
                                 return;
                             }
                         }
@@ -730,6 +771,8 @@ impl ResourceChannelManager {
             },
             // Ignore these messages as they are only sent on very specific channels.
             CoreResourceMsg::CollectMemoryReport(_) |
+            CoreResourceMsg::GrantEventLoop { .. } |
+            CoreResourceMsg::FromScript(..) |
             CoreResourceMsg::RevokeTokenForFile(..) |
             CoreResourceMsg::RefreshTokenForFile(..) => {},
         }

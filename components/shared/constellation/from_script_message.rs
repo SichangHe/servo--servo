@@ -516,6 +516,9 @@ pub struct AuxiliaryWebViewCreationResponse {
     pub new_pipeline_id: PipelineId,
     /// The [`UserContentManagerId`] for this new auxiliary browsing context.
     pub user_content_manager_id: Option<UserContentManagerId>,
+    /// Network and web storage channels of the new pipeline (its own partition).
+    pub resource_threads: ResourceThreads,
+    pub storage_threads: StorageThreads,
 }
 
 /// Specifies the information required to load an iframe.

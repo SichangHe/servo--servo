@@ -67,6 +67,7 @@ quick_cache = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 resvg = { workspace = true }
+isolation_core = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

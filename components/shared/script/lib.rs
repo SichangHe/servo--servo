@@ -101,6 +101,11 @@ pub struct NewPipelineInfo {
     pub target_snapshot_params: TargetSnapshotParams,
     /// Name of this iframe, if any
     pub frame_name: Option<String>,
+    /// Network channels of this pipeline only: the resource thread derives the partition
+    /// (top-level site, frame site) of everything sent on them from the constellation's grant.
+    pub resource_threads: ResourceThreads,
+    /// Web storage channels of this pipeline only (same grant).
+    pub storage_threads: StorageThreads,
 }
 
 /// When a pipeline is closed, should its browsing context be discarded too?

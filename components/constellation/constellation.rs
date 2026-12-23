@@ -126,7 +126,7 @@ use layout_api::{LayoutFactory, ScriptThreadFactory};
 use log::{debug, error, info, trace, warn};
 use media::WindowGLContext;
 use net::image_cache::ImageCacheFactoryImpl;
-use net_traits::pub_domains::registered_domain_name;
+use net_traits::pub_domains::{origin_registered_domain_name, registered_domain_name};
 use net_traits::request::UpgradeInsecureNavigations;
 use net_traits::{self, AsyncRuntime, FetchThread, ResourceThreads};
 use paint_api::{
@@ -390,6 +390,9 @@ pub struct Constellation<STF, SWF> {
     /// resource-related threads. There are two groups of resource threads: one
     /// for public browsing, and one for private browsing.
     pub(crate) public_resource_threads: ResourceThreads,
+
+    /// (top-level site, frame site) granted to each pipeline's own channels; `None` = opaque.
+    partition_sites: FxHashMap<PipelineId, (Option<Host>, Option<Host>)>,
 
     /// Channels for the constellation to send messages to the private
     /// resource-related threads.  There are two groups of resource
@@ -742,6 +745,7 @@ where
                     #[cfg(feature = "bluetooth")]
                     bluetooth_ipc_sender: state.bluetooth_thread,
                     public_resource_threads: state.public_resource_threads,
+                    partition_sites: Default::default(),
                     private_resource_threads: state.private_resource_threads,
                     public_storage_threads: state.public_storage_threads,
                     private_storage_threads: state.private_storage_threads,
@@ -931,6 +935,91 @@ where
         }
     }
 
+    /// (top-level site, frame site) of a pipeline: as granted, or for a pipeline the script
+    /// created itself (initial about:blank of an iframe), that of its parent.
+    fn pipeline_partition(&self, mut pipeline_id: PipelineId) -> (Option<Host>, Option<Host>) {
+        for _ in 0..64 {
+            if let Some(sites) = self.partition_sites.get(&pipeline_id) {
+                return sites.clone();
+            }
+            let Some(parent) = self
+                .pipelines
+                .get(&pipeline_id)
+                .and_then(|pipeline| self.browsing_contexts.get(&pipeline.browsing_context_id))
+                .and_then(|browsing_context| browsing_context.parent_pipeline_id)
+            else {
+                break;
+            };
+            pipeline_id = parent;
+        }
+        (None, None)
+    }
+
+    /// Fresh network and web storage channels for one pipeline, granted the partition
+    /// (top-level site, frame site). Messages on them are routed by this grant only.
+    fn scoped_pipeline_threads(
+        &mut self,
+        pipeline_id: PipelineId,
+        is_private: bool,
+        webviews: &[WebViewId],
+        top_site: Option<Host>,
+        site: Option<Host>,
+    ) -> (ResourceThreads, StorageThreads) {
+        self.partition_sites
+            .insert(pipeline_id, (top_site.clone(), site.clone()));
+        let scope = ScriptEventLoopId::new();
+        let (resource_threads, storage_threads) = if is_private {
+            (&self.private_resource_threads, &self.private_storage_threads)
+        } else {
+            (&self.public_resource_threads, &self.public_storage_threads)
+        };
+        resource_threads.grant_partition(scope, top_site.clone(), site.clone());
+        for webview in webviews {
+            let grant = WebStorageThreadMsg::Grant {
+                event_loop: scope,
+                webview: *webview,
+                top_site: top_site.clone(),
+                site: site.clone(),
+            };
+            if let Err(error) = GenericSend::send(storage_threads, grant) {
+                warn!("Failed to grant web storage access: {error:?}");
+            }
+        }
+        (
+            resource_threads.scoped_to(scope),
+            storage_threads.scoped_to(scope),
+        )
+    }
+
+    /// Tell web storage that `event_loop` hosts `webview` and serves `site`.
+    fn grant_web_storage(&self, event_loop: &EventLoop, webview: WebViewId, site: Option<Host>) {
+        let storage_threads = if event_loop.is_private() {
+            &self.private_storage_threads
+        } else {
+            &self.public_storage_threads
+        };
+        let grant = WebStorageThreadMsg::Grant {
+            event_loop: event_loop.id(),
+            webview,
+            top_site: site.clone(),
+            site,
+        };
+        if let Err(error) = GenericSend::send(storage_threads, grant) {
+            warn!("Failed to grant web storage access: {error:?}");
+        }
+    }
+
+    /// Tell the resource thread which network partition (cookies, HTTP cache, ...) the
+    /// requests of `event_loop` use. Same site as the web storage grant.
+    fn grant_net_partition(&self, event_loop: &EventLoop, site: Option<Host>) {
+        let resource_threads = if event_loop.is_private() {
+            &self.private_resource_threads
+        } else {
+            &self.public_resource_threads
+        };
+        resource_threads.grant_event_loop(event_loop.id(), site);
+    }
+
     fn get_event_loop_for_new_pipeline(
         &self,
         load_data: &LoadData,
@@ -1050,6 +1139,37 @@ where
             Ok(event_loop) => event_loop,
             Err(error) => return self.handle_send_error(new_pipeline_id, error),
         };
+        // The event loop's own channels serve no site: everything a document sends goes
+        // through its pipeline's channels below. (The loop's storage grant only names the
+        // webview, for session storage cloning.)
+        self.grant_net_partition(&event_loop, None);
+        self.grant_web_storage(&event_loop, webview_id, None);
+        // Partition of the new pipeline: (site of the top-level document, own site).
+        let site = if load_data
+            .creation_sandboxing_flag_set
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
+        {
+            None
+        } else if load_data.url.as_str() == "about:blank" || load_data.url.as_str() == "about:srcdoc"
+        {
+            // Same origin as the creator, so same site (as in event loop selection).
+            parent_pipeline_id
+                .or(load_data.creator_pipeline_id)
+                .and_then(|creator| self.pipeline_partition(creator).1)
+        } else {
+            registered_domain_name(&load_data.url)
+        };
+        let top_site = match parent_pipeline_id {
+            None => site.clone(),
+            Some(parent) => self.pipeline_partition(parent).0,
+        };
+        let (resource_threads, storage_threads) = self.scoped_pipeline_threads(
+            new_pipeline_id,
+            is_private,
+            &[webview_id],
+            top_site,
+            site,
+        );
 
         let user_content_manager_id = self
             .webviews
@@ -1067,6 +1187,8 @@ where
             user_content_manager_id,
             target_snapshot_params,
             frame_name: name,
+            resource_threads,
+            storage_threads,
         };
         let pipeline = match Pipeline::spawn(new_pipeline_info, event_loop, self, webview_hidden) {
             Ok(pipeline) => pipeline,
@@ -2261,12 +2383,17 @@ where
         } else {
             self.public_resource_threads.clone()
         };
+        // Shared workers get their own partitioned channel, granted the site of their origin.
+        let worker_loop = ScriptEventLoopId::new();
+        resource_threads.grant_event_loop(worker_loop, origin_registered_domain_name(&origin));
+        let resource_threads = resource_threads.scoped_to(worker_loop);
         request.creation.init.resource_threads = resource_threads.clone();
         request.creation.init.storage_threads = if is_private {
-            self.private_storage_threads.clone()
+            &self.private_storage_threads
         } else {
-            self.public_storage_threads.clone()
-        };
+            &self.public_storage_threads
+        }
+        .scoped_to(ScriptEventLoopId::new());
         request.creation.init.script_to_constellation_chan = self.script_sender.clone();
         request.creation.init.pipeline_id = pipeline_id;
         request.creation.init.online = self.online;
@@ -2857,9 +2984,12 @@ where
                 let (own_sender, receiver) =
                     generic_channel::channel().expect("Failed to create IPC channel!");
 
+                let sw_loop = ScriptEventLoopId::new();
+                self.public_resource_threads
+                    .grant_event_loop(sw_loop, origin_registered_domain_name(&origin));
                 let sw_senders = SWManagerSenders {
                     constellation_sender: self.sw_manager_sender.clone(),
-                    resource_threads: self.public_resource_threads.clone(),
+                    resource_threads: self.public_resource_threads.scoped_to(sw_loop),
                     own_sender: own_sender.clone(),
                     receiver,
                     paint_api: self.paint_proxy.cross_process_paint_api.clone(),
@@ -3301,6 +3431,7 @@ where
         }
         self.remove_worker_animation_frame_providers_for_pipeline(pipeline_id);
 
+        self.partition_sites.remove(&pipeline_id);
         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
             return;
         };
@@ -4091,7 +4222,7 @@ where
             new_browsing_context_id,
             new_webview_id,
             Some(opener_browsing_context_id),
-            script_sender,
+            script_sender.clone(),
             self.paint_proxy.clone(),
             // New auxiliary WebViews start out as visible. The embedder can still
             // hide it with an explicit call to `WebView::hide()` in which case a
@@ -4099,10 +4230,23 @@ where
             false, /* hidden */
             load_data,
         );
+        self.grant_net_partition(&script_sender, None);
+        self.grant_web_storage(&script_sender, new_webview_id, None);
+        // The new top-level about:blank document has its opener's origin, so its site.
+        let site = self.pipeline_partition(opener_pipeline_id).1;
+        let (resource_threads, storage_threads) = self.scoped_pipeline_threads(
+            new_pipeline_id,
+            script_sender.is_private(),
+            &[opener_webview_id, new_webview_id],
+            site.clone(),
+            site,
+        );
         let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
             new_webview_id,
             new_pipeline_id,
             user_content_manager_id,
+            resource_threads,
+            storage_threads,
         }));
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));

@@ -6,8 +6,8 @@ use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::mem::ReportsChan;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::WebViewId;
-use servo_url::ImmutableOrigin;
+use servo_base::id::{ScriptEventLoopId, WebViewId};
+use servo_url::{Host, ImmutableOrigin};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, MallocSizeOf, Serialize)]
 pub enum WebStorageType {
@@ -111,4 +111,18 @@ pub enum WebStorageThreadMsg {
 
     /// Measure memory used by this thread and send the report over the provided channel.
     CollectMemoryReport(ReportsChan),
+
+    /// Constellation only: scope `event_loop` (a pipeline's or an event loop's channel)
+    /// may name `webview` and serves frame site `site` under top-level site `top_site`.
+    /// Data is keyed by (top-level site, origin); `None` sites get no data access.
+    Grant {
+        event_loop: ScriptEventLoopId,
+        webview: WebViewId,
+        top_site: Option<Host>,
+        site: Option<Host>,
+    },
+
+    /// A message from a script event loop's own channel, stamped by its forwarder.
+    /// Only checked data requests within the loop's grant are served.
+    FromScript(ScriptEventLoopId, Box<WebStorageThreadMsg>),
 }

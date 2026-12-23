@@ -330,6 +330,11 @@ pub struct ScriptThread {
     #[no_trace]
     storage_threads: StorageThreads,
 
+    /// Each pipeline's own network and web storage channels, from the constellation (see
+    /// `NewPipelineInfo::resource_threads`). The loop's own channels above serve no site.
+    #[no_trace]
+    pipeline_threads: RefCell<FxHashMap<PipelineId, (ResourceThreads, StorageThreads)>>,
+
     /// A queue of tasks to be executed in this script-thread.
     task_queue: TaskQueue<MainThreadScriptMsg>,
 
@@ -1004,6 +1009,7 @@ impl ScriptThread {
                     image_cache_factory,
                     resource_threads: state.resource_threads,
                     storage_threads: state.storage_threads,
+                    pipeline_threads: Default::default(),
                     task_queue,
                     background_hang_monitor,
                     closing,
@@ -2881,11 +2887,49 @@ impl ScriptThread {
         }
     }
 
+    /// Register the channels the constellation created for a pipeline this thread creates
+    /// itself (auxiliary browsing context).
+    pub(crate) fn set_pipeline_threads(
+        &self,
+        pipeline_id: PipelineId,
+        threads: (ResourceThreads, StorageThreads),
+    ) {
+        self.pipeline_threads
+            .borrow_mut()
+            .insert(pipeline_id, threads);
+    }
+
+    /// Network and web storage channels of a pipeline: its own; for an initial about:blank
+    /// iframe document created here, its parent's (same origin, same top-level site); else
+    /// the loop's (no site: no cookies or storage).
+    fn threads_for(
+        &self,
+        pipeline_id: PipelineId,
+        parent: Option<PipelineId>,
+    ) -> (ResourceThreads, StorageThreads) {
+        let mut threads = self.pipeline_threads.borrow_mut();
+        if let Some(own) = threads.get(&pipeline_id) {
+            return own.clone();
+        }
+        if let Some(parent) = parent.and_then(|parent| threads.get(&parent).cloned()) {
+            threads.insert(pipeline_id, parent.clone());
+            return parent;
+        }
+        (self.resource_threads.clone(), self.storage_threads.clone())
+    }
+
     pub(crate) fn spawn_pipeline(&self, cx: &mut JSContext, new_pipeline_info: NewPipelineInfo) {
         self.profile_event(
             ScriptThreadEventCategory::SpawnPipeline,
             Some(new_pipeline_info.new_pipeline_id),
             || {
+                self.pipeline_threads.borrow_mut().insert(
+                    new_pipeline_info.new_pipeline_id,
+                    (
+                        new_pipeline_info.resource_threads.clone(),
+                        new_pipeline_info.storage_threads.clone(),
+                    ),
+                );
                 // Kick off the fetch for the new resource.
                 let webview_state = self.shared_webview_state(&new_pipeline_info.webview_state);
                 self.pre_page_load(cx, InProgressLoad::new(new_pipeline_info, webview_state));
@@ -3310,6 +3354,7 @@ impl ScriptThread {
         discard_browsing_context: DiscardBrowsingContext,
     ) {
         debug!("{pipeline_id}: Starting pipeline exit.");
+        self.pipeline_threads.borrow_mut().remove(&pipeline_id);
 
         // Abort the parser, if any,
         // to prevent any further incoming networking messages from being handled.
@@ -3692,7 +3737,8 @@ impl ScriptThread {
         });
 
         let loader = DocumentLoader::new_with_threads(
-            self.resource_threads.clone(),
+            self.threads_for(incomplete.pipeline_id, incomplete.parent_info)
+                .0,
             Some(final_url.clone()),
         );
 
@@ -4194,13 +4240,15 @@ impl ScriptThread {
             .push((incomplete.pipeline_id, context));
 
         let request_builder = incomplete.request_builder();
+        let (resource_threads, _) =
+            self.threads_for(incomplete.pipeline_id, incomplete.parent_info);
         incomplete.controller = FetchController::new(
             request_builder.id,
             false,
-            self.resource_threads.core_thread.clone(),
+            resource_threads.core_thread.clone(),
         );
         NavigationListener::new(request_builder, self.senders.self_sender.clone())
-            .initiate_fetch(&self.resource_threads.core_thread, None);
+            .initiate_fetch(&resource_threads.core_thread, None);
         self.incomplete_loads.borrow_mut().push(incomplete);
     }
 
@@ -4387,13 +4435,15 @@ impl ScriptThread {
                 .unwrap_or(200),
         });
 
+        let (resource_threads, _) =
+            self.threads_for(incomplete_load.pipeline_id, incomplete_load.parent_info);
         incomplete_load.controller = FetchController::new(
             request_builder.id,
             false,
-            self.resource_threads.core_thread.clone(),
+            resource_threads.core_thread.clone(),
         );
         NavigationListener::new(request_builder, self.senders.self_sender.clone())
-            .initiate_fetch(&self.resource_threads.core_thread, response_init);
+            .initiate_fetch(&resource_threads.core_thread, response_init);
     }
 
     /// Synchronously fetch a page with fixed content. Stores the `InProgressLoad`
@@ -4847,6 +4897,8 @@ impl ScriptThread {
     ) -> DomRoot<Window> {
         let webview_state = self.shared_webview_state(webview_state);
         let webview_id = webview_state.id;
+        let (resource_threads, storage_threads) =
+            self.threads_for(new_pipeline_id, parent_info_at_creation);
         let window = Window::new(
             cx,
             webview_state,
@@ -4854,8 +4906,8 @@ impl ScriptThread {
             self.senders.self_sender.clone(),
             self.layout_factory.create(layout_config),
             self.senders.image_cache_sender.clone(),
-            self.resource_threads.clone(),
-            self.storage_threads.clone(),
+            resource_threads,
+            storage_threads,
             #[cfg(feature = "bluetooth")]
             self.senders.bluetooth_sender.clone(),
             self.senders.memory_profiler_sender.clone(),

@@ -92,7 +92,7 @@ use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::node::NodeTraits;
 use crate::dom::window::Window;
-use crate::event_loop::script_thread::ScriptThread;
+use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
 use crate::navigation::navigate;
 
@@ -374,6 +374,15 @@ impl WindowProxy {
         window.send_to_constellation(constellation_msg);
 
         let response = response_receiver.recv().unwrap()?;
+        with_script_thread(|script_thread| {
+            script_thread.set_pipeline_threads(
+                response.new_pipeline_id,
+                (
+                    response.resource_threads.clone(),
+                    response.storage_threads.clone(),
+                ),
+            )
+        });
         let new_browsing_context_id = BrowsingContextId::from(response.new_webview_id);
         let webview_state = WebViewState {
             id: response.new_webview_id,

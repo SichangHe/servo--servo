@@ -35,8 +35,8 @@ use servo_base::generic_channel::{
     self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
     SendResult,
 };
-use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId};
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId, ScriptEventLoopId};
+use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 
 use crate::response::RedirectTaint;
@@ -621,6 +621,51 @@ impl ResourceThreads {
         ResourceThreads { core_thread }
     }
 
+    /// Copy whose core sender is a fresh channel owned by `event_loop`. A forwarder thread
+    /// stamps every message with `event_loop`; the resource thread then treats the message
+    /// as coming from an untrusted script and routes it to that loop's partition.
+    /// The forwarder exits when every copy of the new sender is dropped.
+    pub fn scoped_to(&self, event_loop: ScriptEventLoopId) -> ResourceThreads {
+        let (sender, receiver) =
+            generic_channel::channel::<CoreResourceMsg>().expect("Scoped resource chan");
+        let core_thread = self.core_thread.clone();
+        std::thread::Builder::new()
+            .name(format!("ResourceScope{event_loop:?}"))
+            .spawn(move || {
+                while let Ok(msg) = receiver.recv() {
+                    let stamped = CoreResourceMsg::FromScript(event_loop, Box::new(msg));
+                    if core_thread.send(stamped).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("Thread spawning failed");
+        ResourceThreads {
+            core_thread: sender,
+        }
+    }
+
+    /// Constellation only: a first-party grant (top-level site == `site`), see
+    /// [`CoreResourceMsg::GrantEventLoop`].
+    pub fn grant_event_loop(&self, event_loop: ScriptEventLoopId, site: Option<Host>) {
+        self.grant_partition(event_loop, site.clone(), site);
+    }
+
+    /// Constellation only: the scope `event_loop` (a pipeline's channel, see
+    /// [`ResourceThreads::scoped_to`]) serves frame site `site` under top-level site `top_site`.
+    pub fn grant_partition(
+        &self,
+        event_loop: ScriptEventLoopId,
+        top_site: Option<Host>,
+        site: Option<Host>,
+    ) {
+        let _ = self.core_thread.send(CoreResourceMsg::GrantEventLoop {
+            event_loop,
+            top_site,
+            site,
+        });
+    }
+
     pub fn cache_entries(&self) -> Vec<CacheEntryDescriptor> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self
@@ -906,6 +951,20 @@ pub enum CoreResourceMsg {
     RevokeTokenForFile(BlobTokenRevocationRequest),
     RefreshTokenForFile(BlobTokenRefreshRequest),
     StoreCacheToDisk(GenericSender<()>),
+    /// Trusted (constellation only): the event loop `event_loop` serves `site`
+    /// (`None`: opaque, gets a private partition of its own). The first grant fixes the site.
+    /// Cookies, HTTP cache, auth cache, HSTS and connection pool of that loop's fetches
+    /// live in the partition for this site. Ignored when it arrives through `FromScript`.
+    /// `top_site` is the site of the top-level document of the frame tree; the partition
+    /// is (top_site, site), opaque if either is `None`.
+    GrantEventLoop {
+        event_loop: ScriptEventLoopId,
+        top_site: Option<Host>,
+        site: Option<Host>,
+    },
+    /// Added by the per-event-loop forwarder (see [`ResourceThreads::scoped_to`]); the
+    /// event loop identity comes from the channel, never from the message.
+    FromScript(ScriptEventLoopId, Box<CoreResourceMsg>),
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]

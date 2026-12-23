@@ -62,18 +62,20 @@ impl EventLoop {
         let eventloop_waker = constellation.embedder_proxy.event_loop_waker.clone();
         let script_to_embedder_sender = ScriptToEmbedderChan::new(embedder_chan, eventloop_waker);
 
-        let resource_threads = if is_private {
-            constellation.private_resource_threads.clone()
-        } else {
-            constellation.public_resource_threads.clone()
-        };
-        let storage_threads = if is_private {
-            constellation.private_storage_threads.clone()
-        } else {
-            constellation.public_storage_threads.clone()
-        };
-
         let event_loop_id = ScriptEventLoopId::new();
+        let resource_threads = if is_private {
+            &constellation.private_resource_threads
+        } else {
+            &constellation.public_resource_threads
+        }
+        .scoped_to(event_loop_id);
+        let storage_threads = if is_private {
+            &constellation.private_storage_threads
+        } else {
+            &constellation.public_storage_threads
+        }
+        .scoped_to(event_loop_id);
+
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
             script_to_constellation_sender: constellation.script_sender.clone(),

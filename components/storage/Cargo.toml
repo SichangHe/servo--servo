@@ -24,6 +24,7 @@ net_traits = { workspace = true }
 postcard = { workspace = true }
 profile_traits = { workspace = true }
 rusqlite = { workspace = true }
+isolation_core = { workspace = true }
 rustc-hash = { workspace = true }
 sea-query = { workspace = true }
 sea-query-rusqlite = { workspace = true }

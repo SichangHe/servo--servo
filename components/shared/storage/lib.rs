@@ -5,6 +5,7 @@
 use malloc_size_of::malloc_size_of_is_0;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSender, SendResult};
+use servo_base::id::ScriptEventLoopId;
 use servo_url::ImmutableOrigin;
 
 use crate::cache_storage::CacheStorageThreadMessage;
@@ -37,6 +38,31 @@ impl StorageThreads {
             idb_thread,
             web_storage_thread,
             cache_storage_thread,
+        }
+    }
+
+    /// Copy whose web storage sender is a fresh channel owned by `event_loop`.
+    /// A forwarder thread stamps every message with `event_loop`, so the storage thread
+    /// learns the sender from the channel, never from message contents.
+    /// The forwarder exits when every copy of the new sender is dropped.
+    pub fn scoped_to(&self, event_loop: ScriptEventLoopId) -> StorageThreads {
+        let (sender, receiver) =
+            generic_channel::channel::<WebStorageThreadMsg>().expect("Scoped web storage chan");
+        let web_storage_thread = self.web_storage_thread.clone();
+        std::thread::Builder::new()
+            .name(format!("WebStorageScope{event_loop:?}"))
+            .spawn(move || {
+                while let Ok(msg) = receiver.recv() {
+                    let stamped = WebStorageThreadMsg::FromScript(event_loop, Box::new(msg));
+                    if web_storage_thread.send(stamped).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("Thread spawning failed");
+        StorageThreads {
+            web_storage_thread: sender,
+            ..self.clone()
         }
     }
 
