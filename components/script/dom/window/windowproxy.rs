@@ -364,10 +364,11 @@ impl WindowProxy {
             sandboxing_flag_set,
         );
         load_data.is_initial_about_blank = true;
+        let opener_pipeline_id = self.currently_active.get().unwrap();
         let load_info = AuxiliaryWebViewCreationRequest {
             load_data,
             opener_webview_id: window.webview_id(),
-            opener_pipeline_id: self.currently_active.get().unwrap(),
+            opener_pipeline_id,
             response_sender,
         };
         let constellation_msg = ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info);
@@ -375,13 +376,11 @@ impl WindowProxy {
 
         let response = response_receiver.recv().unwrap()?;
         with_script_thread(|script_thread| {
-            script_thread.set_pipeline_threads(
-                response.new_pipeline_id,
-                (
-                    response.resource_threads.clone(),
-                    response.storage_threads.clone(),
-                ),
-            )
+            let threads = response
+                .threads
+                .clone()
+                .unwrap_or_else(|| script_thread.threads_for(opener_pipeline_id, None));
+            script_thread.set_pipeline_threads(response.new_pipeline_id, threads)
         });
         let new_browsing_context_id = BrowsingContextId::from(response.new_webview_id);
         let webview_state = WebViewState {

@@ -428,6 +428,12 @@ pub struct Preferences {
     /// `session_history_max_length` steps in the past will be discarded. Navigating forward
     /// or backward to that entry will cause the entire page to be reloaded.
     pub session_history_max_length: i64,
+    /// Never let one script event loop host documents of two (top-level site, site) pairs, so
+    /// that a compromised script thread holds the channels of one storage and network
+    /// partition only. Same-site documents under different top-level sites (e.g. a third-party
+    /// iframe and a popup of its site) then behave as cross-origin, and a third-party iframe
+    /// cannot open popups. Read once, when Servo starts.
+    pub site_isolation_split_event_loops_by_top_level: bool,
     /// The background color of shell's viewport. This will be used by OpenGL's `glClearColor`.
     pub shell_background_color_rgba: [f64; 4],
     pub webgl_testing_context_creation_error: bool,
@@ -642,6 +648,7 @@ impl Preferences {
             network_max_content_length: 5 * 1024 * 1024,
             perf_thread_boost_enabled: true,
             session_history_max_length: 20,
+            site_isolation_split_event_loops_by_top_level: false,
             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],
             log_filter: String::new(),
             thread_pool_workers_max: 4,

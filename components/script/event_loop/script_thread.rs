@@ -2902,7 +2902,7 @@ impl ScriptThread {
     /// Network and web storage channels of a pipeline: its own; for an initial about:blank
     /// iframe document created here, its parent's (same origin, same top-level site); else
     /// the loop's (no site: no cookies or storage).
-    fn threads_for(
+    pub(crate) fn threads_for(
         &self,
         pipeline_id: PipelineId,
         parent: Option<PipelineId>,

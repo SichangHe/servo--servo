@@ -8500,6 +8500,7 @@ dependencies = [
  "servo-devtools-traits",
  "servo-embedder-traits",
  "servo-fonts",
+ "servo-isolation-core",
  "servo-layout-api",
  "servo-media-thread",
  "servo-net",

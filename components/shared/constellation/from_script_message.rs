@@ -516,9 +516,10 @@ pub struct AuxiliaryWebViewCreationResponse {
     pub new_pipeline_id: PipelineId,
     /// The [`UserContentManagerId`] for this new auxiliary browsing context.
     pub user_content_manager_id: Option<UserContentManagerId>,
-    /// Network and web storage channels of the new pipeline (its own partition).
-    pub resource_threads: ResourceThreads,
-    pub storage_threads: StorageThreads,
+    /// Network and web storage channels of the new pipeline (its own partition). `None` if it
+    /// uses the opener's, which are of the same partition: always so with
+    /// `site_isolation_split_event_loops_by_top_level`.
+    pub threads: Option<(ResourceThreads, StorageThreads)>,
 }
 
 /// Specifies the information required to load an iframe.

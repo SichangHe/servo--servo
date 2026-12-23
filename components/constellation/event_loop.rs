@@ -6,6 +6,7 @@
 //! view of a script thread. When an `EventLoop` is dropped, an `ExitScriptThread`
 //! message is sent to the script thread, asking it to shut down.
 
+use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -13,6 +14,7 @@ use background_hang_monitor_api::{BackgroundHangMonitorControlMsg, HangAlert};
 use embedder_traits::ScriptToEmbedderChan;
 #[cfg(feature = "multiprocess")]
 use embedder_traits::resources::ResourceBytes;
+use isolation_core::LoopBinding;
 use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
@@ -25,6 +27,7 @@ use servo_config::opts::{self, Opts};
 #[cfg(feature = "multiprocess")]
 use servo_config::prefs::{self, Preferences};
 use servo_constellation_traits::ServiceWorkerManagerFactory;
+use servo_url::Host;
 
 use crate::Constellation;
 
@@ -33,6 +36,8 @@ pub struct EventLoop {
     script_chan: GenericSender<ScriptThreadMessage>,
     id: ScriptEventLoopId,
     is_private: bool,
+    /// Which partition's channels this loop may be handed (verified in `isolation_core`).
+    binding: RefCell<LoopBinding<Host>>,
     /// When running in another process, this is an `IpcSender` to the BackgroundHangMonitor
     /// on the other side of the process boundary. When running in the same process, the
     /// BackgroundHangMonitor is shared among all [`EventLoop`]s so this will be `None`.
@@ -143,6 +148,10 @@ impl EventLoop {
             script_chan,
             id,
             is_private,
+            binding: RefCell::new(LoopBinding::new(
+                constellation.split_event_loops,
+                is_private,
+            )),
             background_hang_monitor_sender: None,
             dont_send_or_sync: PhantomData,
         }
@@ -183,6 +192,10 @@ impl EventLoop {
             script_chan,
             id,
             is_private,
+            binding: RefCell::new(LoopBinding::new(
+                constellation.split_event_loops,
+                is_private,
+            )),
             background_hang_monitor_sender: Some(background_hand_monitor_sender),
             dont_send_or_sync: PhantomData,
         })
@@ -194,6 +207,28 @@ impl EventLoop {
 
     pub(crate) fn is_private(&self) -> bool {
         self.is_private
+    }
+
+    /// Whether this loop may host a document of `site` under `top_site`.
+    pub(crate) fn admits(
+        &self,
+        is_private: bool,
+        top_site: &Option<Host>,
+        site: &Option<Host>,
+    ) -> bool {
+        self.binding.borrow().admits(is_private, top_site, site)
+    }
+
+    /// Record that this loop is about to receive the channels of a pipeline of `site` under
+    /// `top_site`. They must not be sent if this returns false.
+    #[must_use]
+    pub(crate) fn bind(
+        &self,
+        is_private: bool,
+        top_site: Option<Host>,
+        site: Option<Host>,
+    ) -> bool {
+        self.binding.borrow_mut().bind(is_private, top_site, site)
     }
 
     /// Send a message to the event loop.

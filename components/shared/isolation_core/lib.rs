@@ -3,7 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! Verified isolation core: the single source of truth for which partition a message from a
-//! script event loop may reach, for web storage and for network state.
+//! script event loop may reach, for web storage and for network state, and which documents the
+//! constellation may place in one event loop.
 //!
 //! This file is plain Rust for `cargo` (the `verus!` macro erases specs and proofs when
 //! `verus_keep_ghost` is unset) and is checked as is by Verus:
@@ -393,4 +394,276 @@ pub proof fn lemma_net_top_level_separation<S, L>(
 {
 }
 
+// ---------------------------------------------------------------------------------------------
+// Which script event loop hosts a document (constellation)
+
+/// Key under which the constellation looks up an event loop in a browsing context group.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct LoopKey<S> {
+    /// Top-level site; `None` when loops are not split by top-level site.
+    pub top: Option<S>,
+    /// Site of the document itself.
+    pub site: S,
+}
+
+pub open spec fn loop_key_spec<S>(split: bool, top: Option<S>, site: Option<S>) -> Option<LoopKey<S>> {
+    match (split, top, site) {
+        (false, _, Some(s)) => Some(LoopKey { top: None, site: s }),
+        (true, Some(t), Some(s)) => Some(LoopKey { top: Some(t), site: s }),
+        _ => None,
+    }
+}
+
+/// Lookup key for a document of `site` under `top`; `None` means "never share by lookup, use a
+/// new loop". Without `split` this is the site alone, as in upstream Servo. With `split`, a
+/// document whose own site or top-level site is opaque never shares a loop by lookup.
+pub fn loop_key<S>(split: bool, top: Option<S>, site: Option<S>) -> (r: Option<LoopKey<S>>)
+    ensures r == loop_key_spec(split, top, site),
+{
+    match (split, top, site) {
+        (false, _, Some(site)) => Some(LoopKey { top: None, site }),
+        (true, Some(top), Some(site)) => Some(LoopKey { top: Some(top), site }),
+        _ => None,
+    }
+}
+
+/// One attempt to hand a loop the channels of a pipeline: (private browsing, top-level site,
+/// site). A `None` site is opaque.
+pub type LoopGrant<S> = (bool, Option<S>, Option<S>);
+
+/// What one event loop may be granted. The constellation keeps one per event loop, for the
+/// lifetime of the loop, and hands the loop a pipeline's channels only if [`Self::bind`]
+/// returns true.
+pub struct LoopBinding<S> {
+    split: bool,
+    private: bool,
+    /// With `split`: (top-level site, site) of the first grant, never changed afterwards.
+    key: Option<(Option<S>, Option<S>)>,
+}
+
+pub closed spec fn new_binding<S>(split: bool, private: bool) -> LoopBinding<S> {
+    LoopBinding { split, private, key: None }
+}
+
+pub closed spec fn loop_admits_spec<S>(b: LoopBinding<S>, g: LoopGrant<S>) -> bool {
+    !b.split || (g.0 == b.private && (b.key is None || b.key == Some((g.1, g.2))))
+}
+
+/// State after an attempt; a refused attempt changes nothing.
+pub closed spec fn loop_bind_spec<S>(b: LoopBinding<S>, g: LoopGrant<S>) -> LoopBinding<S> {
+    if b.split && loop_admits_spec(b, g) {
+        LoopBinding { split: b.split, private: b.private, key: Some((g.1, g.2)) }
+    } else {
+        b
+    }
+}
+
+impl<S: PartialEq> LoopBinding<S> {
+    pub fn new(split: bool, private: bool) -> (r: Self)
+        ensures r == new_binding::<S>(split, private),
+    {
+        LoopBinding { split, private, key: None }
+    }
+
+    /// Whether the loop may be handed channels for (private, top, site). Always true without
+    /// `split`.
+    pub fn admits(&self, private: bool, top: &Option<S>, site: &Option<S>) -> (r: bool)
+        requires obeys_concrete_eq::<S>(),
+        ensures r == loop_admits_spec(*self, (private, *top, *site)),
+    {
+        if !self.split { return true; }
+        if private != self.private { return false; }
+        match &self.key {
+            None => true,
+            Some((bound_top, bound_site)) => same_site(top, bound_top) && same_site(site, bound_site),
+        }
+    }
+
+    /// Record a grant. The caller sends channels to the loop only if this returns true.
+    pub fn bind(&mut self, private: bool, top: Option<S>, site: Option<S>) -> (r: bool)
+        requires obeys_concrete_eq::<S>(),
+        ensures
+            r == loop_admits_spec(*old(self), (private, top, site)),
+            *final(self) == loop_bind_spec(*old(self), (private, top, site)),
+    {
+        if !self.admits(private, &top, &site) { return false; }
+        if self.split { self.key = Some((top, site)); }
+        true
+    }
+}
+
+/// Binding of a loop after any sequence of grant attempts.
+pub open spec fn loop_run<S>(b: LoopBinding<S>, attempts: Seq<LoopGrant<S>>) -> LoopBinding<S>
+    decreases attempts.len(),
+{
+    if attempts.len() == 0 { b } else {
+        loop_bind_spec(loop_run(b, attempts.drop_last()), attempts.last())
+    }
+}
+
+/// The `i`-th attempt was accepted, so the loop holds its channels.
+pub open spec fn loop_holds<S>(b: LoopBinding<S>, attempts: Seq<LoopGrant<S>>, i: int) -> bool {
+    0 <= i < attempts.len() && loop_admits_spec(loop_run(b, attempts.take(i)), attempts[i])
+}
+
+/// After any attempts, the binding remembers the key of every accepted one.
+proof fn lemma_loop_run_remembers<S>(private: bool, attempts: Seq<LoopGrant<S>>, i: int)
+    requires loop_holds(new_binding(true, private), attempts, i),
+    ensures ({
+        let b = loop_run(new_binding(true, private), attempts);
+        &&& b.split && b.private == private
+        &&& b.key == Some((attempts[i].1, attempts[i].2))
+        &&& attempts[i].0 == private
+    }),
+    decreases attempts.len(),
+{
+    let start = new_binding::<S>(true, private);
+    let before = attempts.drop_last();
+    lemma_loop_run_fixed(start, before);
+    if i < before.len() {
+        assert(before.take(i) == attempts.take(i));
+        assert(before[i] == attempts[i]);
+        lemma_loop_run_remembers(private, before, i);
+    } else {
+        assert(before == attempts.take(i));
+    }
+}
+
+proof fn lemma_loop_run_fixed<S>(b: LoopBinding<S>, attempts: Seq<LoopGrant<S>>)
+    ensures
+        loop_run(b, attempts).split == b.split,
+        loop_run(b, attempts).private == b.private,
+        !b.split ==> loop_run(b, attempts) == b,
+    decreases attempts.len(),
+{
+    if attempts.len() > 0 { lemma_loop_run_fixed(b, attempts.drop_last()); }
+}
+
+/// With `split`, all pipeline channels a loop ever holds have one (private, top, site),
+/// whatever sequence of pipelines the constellation tried to place in it.
+pub proof fn lemma_split_loop_one_key<S>(private: bool, attempts: Seq<LoopGrant<S>>, i: int, j: int)
+    requires
+        loop_holds(new_binding(true, private), attempts, i),
+        loop_holds(new_binding(true, private), attempts, j),
+    ensures attempts[i] == attempts[j], attempts[i].0 == private,
+{
+    lemma_loop_run_remembers(private, attempts, i);
+    lemma_loop_run_remembers(private, attempts, j);
+}
+
+/// Without `split`, nothing is ever refused and the lookup depends on the site alone: event
+/// loop selection is what it was.
+pub proof fn lemma_unsplit_unchanged<S>(private: bool, attempts: Seq<LoopGrant<S>>, g: LoopGrant<S>,
+    t1: Option<S>, s1: S, t2: Option<S>, s2: S)
+    ensures
+        loop_admits_spec(loop_run(new_binding(false, private), attempts), g),
+        (loop_key_spec(false, t1, Some(s1)) == loop_key_spec(false, t2, Some(s2))) <==> s1 == s2,
+        loop_key_spec(false, t1, Some(s1)) is Some,
+        loop_key_spec::<S>(false, t1, None) is None,
+{
+    lemma_loop_run_fixed(new_binding::<S>(false, private), attempts);
+}
+
+/// With `split`, documents find the same loop by lookup only if both sites are equal and
+/// neither is opaque.
+pub proof fn lemma_split_loop_key_injective<S>(t1: Option<S>, s1: Option<S>, t2: Option<S>, s2: Option<S>)
+    requires
+        loop_key_spec(true, t1, s1) is Some,
+        loop_key_spec(true, t1, s1) == loop_key_spec(true, t2, s2),
+    ensures t1 == t2, s1 == s2, t1 is Some, s1 is Some,
+{
+}
+
+/// What a compromised loop can reach with `split`: scopes `e1`, `e2` are channels it holds
+/// (accepted attempts `i`, `j`), granted as the constellation grants them. Whatever it sends
+/// on them, network messages go to one and the same partition, or each to an opaque partition
+/// that belongs to that very scope; web storage accepts one and the same partition.
+pub proof fn lemma_split_loop_one_partition<L, W, S>(
+    private: bool, attempts: Seq<LoopGrant<S>>, i: int, j: int,
+    net: Map<L, PartitionKey<S, L>>, storage: Map<L, StorageGrant<W, S>>, e1: L, e2: L,
+    r1: NetRequest<S>, r2: NetRequest<S>, q1: StorageRequest<W, S>, q2: StorageRequest<W, S>)
+    requires
+        loop_holds(new_binding(true, private), attempts, i),
+        loop_holds(new_binding(true, private), attempts, j),
+        net.contains_key(e1), net[e1] == key_from_grant(e1, attempts[i].1, attempts[i].2),
+        net.contains_key(e2), net[e2] == key_from_grant(e2, attempts[j].1, attempts[j].2),
+        storage.contains_key(e1), storage[e1].top == attempts[i].1, storage[e1].site == attempts[i].2,
+        storage.contains_key(e2), storage[e2].top == attempts[j].1, storage[e2].site == attempts[j].2,
+    ensures
+        net_route_spec(net, e1, r1) is Partition && net_route_spec(net, e2, r2) is Partition ==> {
+            let (k1, k2) = (net_route_spec(net, e1, r1)->Partition_0, net_route_spec(net, e2, r2)->Partition_0);
+            k1 == k2 || (k1 == PartitionKey::<S, L>::Opaque(e1) && k2 == PartitionKey::<S, L>::Opaque(e2))
+        },
+        q1 is Data && q2 is Data && storage_may_send_spec(storage, e1, q1) && storage_may_send_spec(storage, e2, q2)
+            ==> storage_partition(storage[e1]) == storage_partition(storage[e2]),
+{
+    lemma_split_loop_one_key(private, attempts, i, j);
+}
+
 } // verus!
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::*;
+
+    /// (private, top-level site, site)
+    fn grant(top: &'static str, site: &'static str) -> LoopGrant<&'static str> {
+        let host = |name| Some(name).filter(|name: &&str| !name.is_empty());
+        (false, host(top), host(site))
+    }
+
+    fn bind(binding: &mut LoopBinding<&'static str>, grant: LoopGrant<&'static str>) -> bool {
+        let admitted = binding.admits(grant.0, &grant.1, &grant.2);
+        assert_eq!(binding.bind(grant.0, grant.1, grant.2), admitted);
+        admitted
+    }
+
+    #[test]
+    fn split_loop_keeps_its_first_key() {
+        let mut binding = LoopBinding::new(true, false);
+        assert!(bind(&mut binding, grant("b.com", "a.com")));
+        // Popup or tab of a.com, a.com under another site, another site, opaque, private.
+        assert!(!bind(&mut binding, grant("a.com", "a.com")));
+        assert!(!bind(&mut binding, grant("c.com", "a.com")));
+        assert!(!bind(&mut binding, grant("b.com", "b.com")));
+        assert!(!bind(&mut binding, grant("b.com", "")));
+        assert!(!bind(&mut binding, grant("", "a.com")));
+        assert!(!bind(&mut binding, (true, Some("b.com"), Some("a.com"))));
+        // Refusals did not change the binding.
+        assert!(bind(&mut binding, grant("b.com", "a.com")));
+    }
+
+    #[test]
+    fn split_opaque_loop_stays_opaque() {
+        let mut binding = LoopBinding::new(true, false);
+        assert!(bind(&mut binding, grant("b.com", "")));
+        assert!(bind(&mut binding, grant("b.com", "")));
+        assert!(!bind(&mut binding, grant("", "")));
+        assert!(!bind(&mut binding, grant("b.com", "a.com")));
+    }
+
+    #[test]
+    fn unsplit_loop_admits_everything() {
+        let mut binding = LoopBinding::new(false, false);
+        for (top, site) in [("a.com", "a.com"), ("b.com", "a.com"), ("", ""), ("b.com", "")] {
+            assert!(bind(&mut binding, grant(top, site)));
+        }
+        assert!(bind(&mut binding, (true, None, None)));
+    }
+
+    #[test]
+    fn lookup_key() {
+        let key = |split, top, site| {
+            let (_, top, site) = grant(top, site);
+            loop_key(split, top, site)
+        };
+        assert_eq!(key(false, "a.com", "a.com"), key(false, "b.com", "a.com"));
+        assert_eq!(key(false, "", "a.com"), key(false, "b.com", "a.com"));
+        assert_ne!(key(false, "a.com", "a.com"), key(false, "a.com", "b.com"));
+        assert_eq!(key(false, "a.com", ""), None);
+        assert_ne!(key(true, "a.com", "a.com"), key(true, "b.com", "a.com"));
+        assert_eq!(key(true, "b.com", "a.com"), key(true, "b.com", "a.com"));
+        assert_eq!(key(true, "", "a.com"), None);
+        assert_eq!(key(true, "a.com", ""), None);
+    }
+}

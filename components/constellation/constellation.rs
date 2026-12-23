@@ -121,6 +121,7 @@ use embedder_traits::{
 use euclid::default::Size2D as UntypedSize2D;
 use fonts::SystemFontServiceProxy;
 use ipc_channel::router::ROUTER;
+use isolation_core::{LoopKey, PartitionKey, loop_key};
 use keyboard_types::{Key, KeyState, Modifiers, NamedKey};
 use layout_api::{LayoutFactory, ScriptThreadFactory};
 use log::{debug, error, info, trace, warn};
@@ -247,6 +248,25 @@ struct WebRenderWGPU {
     wgpu_image_map: WebGpuExternalImageMap,
 }
 
+/// The partition of a pipeline's network and storage channels.
+#[derive(Clone)]
+struct PipelinePartition {
+    /// The scope that the resource and storage threads know the channels by.
+    scope: ScriptEventLoopId,
+    /// Site of the top-level document of the frame tree; `None` = opaque.
+    top_site: Option<Host>,
+    /// Site of the document; `None` = opaque.
+    site: Option<Host>,
+}
+
+/// Origin, private browsing, and with `site_isolation_split_event_loops_by_top_level` the
+/// partition of the document that connects.
+type SharedWorkerManagerKey = (
+    ImmutableOrigin,
+    bool,
+    Option<PartitionKey<Host, PipelineId>>,
+);
+
 /// A browsing context group.
 ///
 /// <https://html.spec.whatwg.org/multipage/#browsing-context-group>
@@ -259,7 +279,10 @@ pub(crate) struct BrowsingContextGroup {
     /// who are part of the same browsing-context group
     /// share an event loop, since they can use `document.domain`
     /// to become same-origin, at which point they can share DOM objects.
-    event_loops: HashMap<Host, Weak<EventLoop>>,
+    ///
+    /// With `site_isolation_split_event_loops_by_top_level`, the key also has the top-level
+    /// site, and same-site documents under different top-level sites cannot do so.
+    event_loops: HashMap<LoopKey<Host>, Weak<EventLoop>>,
 
     /// The set of all WebGPU channels in this BrowsingContextGroup.
     #[cfg(feature = "webgpu")]
@@ -391,8 +414,11 @@ pub struct Constellation<STF, SWF> {
     /// for public browsing, and one for private browsing.
     pub(crate) public_resource_threads: ResourceThreads,
 
-    /// (top-level site, frame site) granted to each pipeline's own channels; `None` = opaque.
-    partition_sites: FxHashMap<PipelineId, (Option<Host>, Option<Host>)>,
+    /// What each pipeline's own channels were granted.
+    partition_sites: FxHashMap<PipelineId, PipelinePartition>,
+
+    /// The preference `site_isolation_split_event_loops_by_top_level` at startup.
+    pub(crate) split_event_loops: bool,
 
     /// Channels for the constellation to send messages to the private
     /// resource-related threads.  There are two groups of resource
@@ -435,7 +461,7 @@ pub struct Constellation<STF, SWF> {
 
     /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
     shared_worker_managers: HashMap<
-        (ImmutableOrigin, bool),
+        SharedWorkerManagerKey,
         (ScriptEventLoopId, GenericSender<SharedWorkerManagerMessage>),
     >,
     shared_worker_manager_hosts: HashMap<ScriptEventLoopId, SharedWorkerManagerHost>,
@@ -746,6 +772,7 @@ where
                     bluetooth_ipc_sender: state.bluetooth_thread,
                     public_resource_threads: state.public_resource_threads,
                     partition_sites: Default::default(),
+                    split_event_loops: pref!(site_isolation_split_event_loops_by_top_level),
                     private_resource_threads: state.private_resource_threads,
                     public_storage_threads: state.public_storage_threads,
                     private_storage_threads: state.private_storage_threads,
@@ -904,7 +931,7 @@ where
 
     fn get_event_loop(
         &self,
-        host: &Host,
+        key: &LoopKey<Host>,
         webview_id: &WebViewId,
     ) -> Result<Weak<EventLoop>, &'static str> {
         let Some(browsing_context_group) = self.browsing_context_group_for_webview_id(webview_id)
@@ -914,12 +941,17 @@ where
         browsing_context_group
             .borrow()
             .event_loops
-            .get(host)
+            .get(key)
             .ok_or("Trying to get an event-loop from an unknown browsing context group")
             .cloned()
     }
 
-    fn set_event_loop(&mut self, event_loop: &Rc<EventLoop>, host: Host, webview_id: &WebViewId) {
+    fn set_event_loop(
+        &mut self,
+        event_loop: &Rc<EventLoop>,
+        key: LoopKey<Host>,
+        webview_id: &WebViewId,
+    ) {
         let Some(browsing_context_group) = self.browsing_context_group_for_webview_id(webview_id)
         else {
             return warn!("Trying to add an event loop to an unknown WebView ({webview_id})");
@@ -928,19 +960,19 @@ where
         if browsing_context_group
             .borrow_mut()
             .event_loops
-            .insert(host.clone(), Rc::downgrade(event_loop))
+            .insert(key.clone(), Rc::downgrade(event_loop))
             .is_some_and(|old_event_loop| old_event_loop.strong_count() != 0)
         {
-            warn!("Double-setting an event loop for {host:?} in {webview_id:?}");
+            warn!("Double-setting an event loop for {key:?} in {webview_id:?}");
         }
     }
 
-    /// (top-level site, frame site) of a pipeline: as granted, or for a pipeline the script
-    /// created itself (initial about:blank of an iframe), that of its parent.
-    fn pipeline_partition(&self, mut pipeline_id: PipelineId) -> (Option<Host>, Option<Host>) {
+    /// Partition of a pipeline: as granted, or for a pipeline the script created itself
+    /// (initial about:blank of an iframe), that of its parent.
+    fn pipeline_partition(&self, mut pipeline_id: PipelineId) -> Option<PipelinePartition> {
         for _ in 0..64 {
-            if let Some(sites) = self.partition_sites.get(&pipeline_id) {
-                return sites.clone();
+            if let Some(partition) = self.partition_sites.get(&pipeline_id) {
+                return Some(partition.clone());
             }
             let Some(parent) = self
                 .pipelines
@@ -952,24 +984,59 @@ where
             };
             pipeline_id = parent;
         }
-        (None, None)
+        None
+    }
+
+    /// With split event loops, which partition a pipeline is in; an opaque one is its own.
+    fn split_partition_key(
+        &self,
+        pipeline_id: PipelineId,
+    ) -> Option<PartitionKey<Host, PipelineId>> {
+        if !self.split_event_loops {
+            return None;
+        }
+        match self.pipeline_partition(pipeline_id) {
+            Some(PipelinePartition {
+                top_site: Some(top_site),
+                site: Some(site),
+                ..
+            }) => Some(PartitionKey::Site(top_site, site)),
+            _ => Some(PartitionKey::Opaque(pipeline_id)),
+        }
     }
 
     /// Fresh network and web storage channels for one pipeline, granted the partition
     /// (top-level site, frame site). Messages on them are routed by this grant only.
+    ///
+    /// This is the only place that makes such channels, always for `event_loop`: `None` if that
+    /// loop is already bound to another partition. Nothing is granted then.
     fn scoped_pipeline_threads(
         &mut self,
+        event_loop: &EventLoop,
         pipeline_id: PipelineId,
         is_private: bool,
         webviews: &[WebViewId],
         top_site: Option<Host>,
         site: Option<Host>,
-    ) -> (ResourceThreads, StorageThreads) {
-        self.partition_sites
-            .insert(pipeline_id, (top_site.clone(), site.clone()));
+    ) -> Option<(ResourceThreads, StorageThreads)> {
+        if !event_loop.bind(is_private, top_site.clone(), site.clone()) {
+            error!("{pipeline_id}: event loop belongs to another partition");
+            return None;
+        }
         let scope = ScriptEventLoopId::new();
+        self.partition_sites.insert(
+            pipeline_id,
+            PipelinePartition {
+                scope,
+                top_site: top_site.clone(),
+                site: site.clone(),
+            },
+        );
         let (resource_threads, storage_threads) = if is_private {
-            (&self.private_resource_threads, &self.private_storage_threads)
+            (
+                &self.private_resource_threads,
+                &self.private_storage_threads,
+            )
         } else {
             (&self.public_resource_threads, &self.public_storage_threads)
         };
@@ -985,10 +1052,40 @@ where
                 warn!("Failed to grant web storage access: {error:?}");
             }
         }
-        (
+        Some((
             resource_threads.scoped_to(scope),
             storage_threads.scoped_to(scope),
-        )
+        ))
+    }
+
+    /// Let `pipeline_id`, an about:blank document in a new webview, use the channels that its
+    /// opener already has. The constellation then sends no channels at all, so it does not
+    /// matter whether the script thread that asked really hosts the opener.
+    fn share_opener_threads(
+        &mut self,
+        opener_pipeline_id: PipelineId,
+        pipeline_id: PipelineId,
+        webview: WebViewId,
+        is_private: bool,
+    ) {
+        let Some(partition) = self.pipeline_partition(opener_pipeline_id) else {
+            return;
+        };
+        let grant = WebStorageThreadMsg::Grant {
+            event_loop: partition.scope,
+            webview,
+            top_site: partition.top_site.clone(),
+            site: partition.site.clone(),
+        };
+        let storage_threads = if is_private {
+            &self.private_storage_threads
+        } else {
+            &self.public_storage_threads
+        };
+        if let Err(error) = GenericSend::send(storage_threads, grant) {
+            warn!("Failed to grant web storage access: {error:?}");
+        }
+        self.partition_sites.insert(pipeline_id, partition);
     }
 
     /// Tell web storage that `event_loop` hosts `webview` and serves `site`.
@@ -1020,12 +1117,18 @@ where
         resource_threads.grant_event_loop(event_loop.id(), site);
     }
 
+    /// An existing event loop for a new pipeline of `site` under `top_site`. `key` is its
+    /// lookup key. With split event loops, never one that is bound to another partition.
+    #[expect(clippy::too_many_arguments)]
     fn get_event_loop_for_new_pipeline(
         &self,
         load_data: &LoadData,
         webview_id: WebViewId,
         parent_pipeline_id: Option<PipelineId>,
-        registered_domain_name: &Option<Host>,
+        key: &Option<LoopKey<Host>>,
+        is_private: bool,
+        top_site: &Option<Host>,
+        site: &Option<Host>,
     ) -> Option<Rc<EventLoop>> {
         // Never reuse an existing EventLoop when requesting a sandboxed origin.
         if load_data
@@ -1039,31 +1142,33 @@ where
         // event loop. This must match the logic in the ScriptThread when determining
         // the proper origin.
         if load_data.url.as_str() == "about:blank" || load_data.url.as_str() == "about:srcdoc" {
-            if let Some(parent) =
-                parent_pipeline_id.and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
-            {
-                return Some(parent.event_loop.clone());
-            }
-
-            if let Some(creator) = load_data
-                .creator_pipeline_id
+            let source = parent_pipeline_id
                 .and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
+                .or_else(|| {
+                    load_data
+                        .creator_pipeline_id
+                        .and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
+                });
+            if let Some(source) = source &&
+                source.event_loop.admits(is_private, top_site, site)
             {
-                return Some(creator.event_loop.clone());
+                return Some(source.event_loop.clone());
             }
 
             // This might happen if a new Pipeline is requested and in the meantime the parent
             // Pipeline has shut down. In this case, just make a new ScriptThread.
-            return None;
+            if !self.split_event_loops {
+                return None;
+            }
+            // With split event loops, the creator can also be under another top-level site,
+            // e.g. a third-party iframe that navigates the top-level document to about:blank.
+            // The ScriptThread then gets the origin from the load data.
         }
 
-        let Some(registered_domain_name) = registered_domain_name else {
-            return None;
-        };
-
-        self.get_event_loop(registered_domain_name, &webview_id)
+        self.get_event_loop(key.as_ref()?, &webview_id)
             .ok()?
             .upgrade()
+            .filter(|event_loop| event_loop.admits(is_private, top_site, site))
     }
 
     fn get_or_create_event_loop_for_new_pipeline(
@@ -1072,28 +1177,37 @@ where
         parent_pipeline_id: Option<PipelineId>,
         load_data: &LoadData,
         is_private: bool,
+        top_site: &Option<Host>,
+        site: &Option<Host>,
     ) -> Result<Rc<EventLoop>, SendError> {
-        let registered_domain_name = if load_data
+        let key_site = if load_data
             .creation_sandboxing_flag_set
             .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
         {
             None
+        } else if self.split_event_loops {
+            // Unlike the URL's, this is also set for about:blank and about:srcdoc.
+            site.clone()
         } else {
             registered_domain_name(&load_data.url)
         };
+        let key = loop_key(self.split_event_loops, top_site.clone(), key_site);
 
         if let Some(event_loop) = self.get_event_loop_for_new_pipeline(
             load_data,
             webview_id,
             parent_pipeline_id,
-            &registered_domain_name,
+            &key,
+            is_private,
+            top_site,
+            site,
         ) {
             return Ok(event_loop);
         }
 
         let event_loop = EventLoop::spawn(self, is_private)?;
-        if let Some(registered_domain_name) = registered_domain_name {
-            self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
+        if let Some(key) = key {
+            self.set_event_loop(&event_loop, key, &webview_id);
         }
         Ok(event_loop)
     }
@@ -1130,11 +1244,35 @@ where
             (webview.hidden(), webview.state())
         };
 
+        // Partition of the new pipeline: (site of the top-level document, own site).
+        let site = if load_data
+            .creation_sandboxing_flag_set
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
+        {
+            None
+        } else if load_data.url.as_str() == "about:blank" ||
+            load_data.url.as_str() == "about:srcdoc"
+        {
+            // Same origin as the creator, so same site (as in event loop selection).
+            parent_pipeline_id
+                .or(load_data.creator_pipeline_id)
+                .and_then(|creator| self.pipeline_partition(creator)?.site)
+        } else {
+            registered_domain_name(&load_data.url)
+        };
+        let top_site = match parent_pipeline_id {
+            None => site.clone(),
+            Some(parent) => self
+                .pipeline_partition(parent)
+                .and_then(|partition| partition.top_site),
+        };
         let event_loop = match self.get_or_create_event_loop_for_new_pipeline(
             webview_id,
             parent_pipeline_id,
             &load_data,
             is_private,
+            &top_site,
+            &site,
         ) {
             Ok(event_loop) => event_loop,
             Err(error) => return self.handle_send_error(new_pipeline_id, error),
@@ -1144,32 +1282,17 @@ where
         // webview, for session storage cloning.)
         self.grant_net_partition(&event_loop, None);
         self.grant_web_storage(&event_loop, webview_id, None);
-        // Partition of the new pipeline: (site of the top-level document, own site).
-        let site = if load_data
-            .creation_sandboxing_flag_set
-            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
-        {
-            None
-        } else if load_data.url.as_str() == "about:blank" || load_data.url.as_str() == "about:srcdoc"
-        {
-            // Same origin as the creator, so same site (as in event loop selection).
-            parent_pipeline_id
-                .or(load_data.creator_pipeline_id)
-                .and_then(|creator| self.pipeline_partition(creator).1)
-        } else {
-            registered_domain_name(&load_data.url)
-        };
-        let top_site = match parent_pipeline_id {
-            None => site.clone(),
-            Some(parent) => self.pipeline_partition(parent).0,
-        };
-        let (resource_threads, storage_threads) = self.scoped_pipeline_threads(
+        let Some((resource_threads, storage_threads)) = self.scoped_pipeline_threads(
+            &event_loop,
             new_pipeline_id,
             is_private,
             &[webview_id],
             top_site,
             site,
-        );
+        ) else {
+            // Not reached: the loop is new or was just asked whether it admits the partition.
+            return;
+        };
 
         let user_content_manager_id = self
             .webviews
@@ -2377,15 +2500,26 @@ where
         }
         let origin = request.creation.init.origin.clone();
         let is_private = pipeline.event_loop.is_private();
-        let key = (origin.clone(), is_private);
+        let partition = self.split_partition_key(pipeline_id);
+        let key = (origin.clone(), is_private, partition.clone());
         let resource_threads = if is_private {
             self.private_resource_threads.clone()
         } else {
             self.public_resource_threads.clone()
         };
-        // Shared workers get their own partitioned channel, granted the site of their origin.
+        // Shared workers get their own partitioned channel, granted the site of their origin, or
+        // with split event loops the partition of the document that connects.
         let worker_loop = ScriptEventLoopId::new();
-        resource_threads.grant_event_loop(worker_loop, origin_registered_domain_name(&origin));
+        match partition {
+            None => resource_threads
+                .grant_event_loop(worker_loop, origin_registered_domain_name(&origin)),
+            Some(PartitionKey::Site(top_site, site)) => {
+                resource_threads.grant_partition(worker_loop, Some(top_site), Some(site))
+            },
+            Some(PartitionKey::Opaque(_)) => {
+                resource_threads.grant_partition(worker_loop, None, None)
+            },
+        }
         let resource_threads = resource_threads.scoped_to(worker_loop);
         request.creation.init.resource_threads = resource_threads.clone();
         request.creation.init.storage_threads = if is_private {
@@ -3058,9 +3192,14 @@ where
         }
         .iter()
         .filter_map(|interested_id| self.pipelines.get(interested_id));
+        let partition = self.split_partition_key(pipeline_id);
 
         for pipeline in interested {
             if pipeline.id == pipeline_id || pipeline.url.origin() != origin {
+                continue;
+            }
+            // With split event loops, do not tell a loop about another partition's storage.
+            if self.split_partition_key(pipeline.id) != partition {
                 continue;
             }
 
@@ -4169,6 +4308,22 @@ where
             return;
         };
 
+        // The new top-level about:blank document has its opener's origin, so its site, and the
+        // opener's script thread has already decided to host it. With split event loops that is
+        // possible only if the opener is first-party: otherwise the popup is blocked.
+        let site = self
+            .pipeline_partition(opener_pipeline_id)
+            .and_then(|partition| partition.site);
+        if let Some(opener) = self.pipelines.get(&opener_pipeline_id) &&
+            !opener
+                .event_loop
+                .admits(opener.event_loop.is_private(), &site, &site)
+        {
+            warn!("{opener_pipeline_id}: Blocked popup of a third-party document");
+            let _ = response_sender.send(None);
+            return;
+        }
+
         let Some((webview_id_sender, webview_id_receiver)) = generic_channel::channel() else {
             warn!("Failed to create channel");
             let _ = response_sender.send(None);
@@ -4232,21 +4387,29 @@ where
         );
         self.grant_net_partition(&script_sender, None);
         self.grant_web_storage(&script_sender, new_webview_id, None);
-        // The new top-level about:blank document has its opener's origin, so its site.
-        let site = self.pipeline_partition(opener_pipeline_id).1;
-        let (resource_threads, storage_threads) = self.scoped_pipeline_threads(
-            new_pipeline_id,
-            script_sender.is_private(),
-            &[opener_webview_id, new_webview_id],
-            site.clone(),
-            site,
-        );
+        let threads = if self.split_event_loops {
+            self.share_opener_threads(
+                opener_pipeline_id,
+                new_pipeline_id,
+                new_webview_id,
+                script_sender.is_private(),
+            );
+            None
+        } else {
+            self.scoped_pipeline_threads(
+                &script_sender,
+                new_pipeline_id,
+                script_sender.is_private(),
+                &[opener_webview_id, new_webview_id],
+                site.clone(),
+                site,
+            )
+        };
         let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
             new_webview_id,
             new_pipeline_id,
             user_content_manager_id,
-            resource_threads,
-            storage_threads,
+            threads,
         }));
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
