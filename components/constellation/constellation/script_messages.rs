@@ -17,7 +17,8 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::{JavaScriptEvaluationId, WakeLockType};
 use isolation_core::{
-    Claim, LoadContent, LoadTarget, MessageClass, PortHolders, ScriptSenders, SourceFacts,
+    Claim, LoadContent, LoadTarget, MessageClass, PortHolders, PortSender, ScriptSenders,
+    SourceFacts,
 };
 use layout_api::ScriptThreadFactory;
 use log::{error, warn};
@@ -51,7 +52,8 @@ pub(super) type StampedScriptMessage = (
 /// Of the browsing context groups. Only compared while the group is alive.
 type GroupAddress = usize;
 
-type ScriptClaim = Claim<ScriptEventLoopId, PipelineId, PipelineNamespaceId, Host, GroupAddress>;
+type ScriptClaim =
+    Claim<ScriptEventLoopId, PipelineId, PipelineNamespaceId, Host, GroupAddress, ImmutableOrigin>;
 
 /// Enough for the navigations of one iframe that can be under way at a time.
 const MAX_RELAYED_NAVIGATIONS: usize = 8;
@@ -177,6 +179,10 @@ fn shipped_ports(message: &ScriptToConstellationMessage) -> Vec<MessagePortId> {
         ScriptToConstellationMessage::ConnectSharedWorker(request) => {
             port_and_buffered(&request.port)
         },
+        // Buffered messages that go on to where the port is now.
+        ScriptToConstellationMessage::MessagePortTransferResult(_, _, failed) => {
+            ports_in_tasks(failed.values().flat_map(|info| &info.port_message_queue))
+        },
         _ => vec![],
     }
 }
@@ -204,8 +210,8 @@ pub(super) fn refuse_script_message(message: ScriptToConstellationMessage) {
             request.reply.send(SharedWorkerClientMessage::Error)
         },
         Message::ServiceWorkerAlgorithm(algorithm) => match algorithm {
-            ServiceWorkerAlgorithm::StartRegister(job) |
-            ServiceWorkerAlgorithm::Unregister(job) => {
+            ServiceWorkerAlgorithm::StartRegister(job)
+            | ServiceWorkerAlgorithm::Unregister(job) => {
                 job.client
                     .send(ServiceWorkerAlgorithmResult::Job(JobResult::RejectPromise(
                         JobError::SecurityError,
@@ -453,8 +459,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     /// Whether the document of `source` wants to load itself again, and is an about:srcdoc one.
     /// Only the parent may send the text of these, but the constellation has it.
     fn reloads_srcdoc(&self, source: PipelineId, load_data: &LoadData) -> bool {
-        load_data.url.as_str() == "about:srcdoc" &&
-            self.pipelines.get(&source).is_some_and(|pipeline| {
+        load_data.url.as_str() == "about:srcdoc"
+            && self.pipelines.get(&source).is_some_and(|pipeline| {
                 pipeline.url.as_str() == "about:srcdoc" && pipeline.load_data.author().is_some()
             })
     }
@@ -502,7 +508,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         ports: Vec<MessagePortId>,
     ) {
         for port in ports {
-            self.script_messages.ports.deliver(event_loop, port);
+            self.script_messages.ports.deliver(event_loop, port, false);
         }
     }
 
@@ -538,19 +544,6 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         self.script_messages.ports.remove(port);
     }
 
-    /// Whether `origin` is that of the source of a message: exact, unlike [`Claim::Origin`].
-    pub(super) fn origin_is_of_source(
-        &self,
-        sender: ScriptEventLoopId,
-        source: PipelineId,
-        origin: &ImmutableOrigin,
-    ) -> bool {
-        match self.script_messages.worker_origins.get(&sender) {
-            Some(worker_origin) => worker_origin == origin,
-            None => self.check_origin_against_pipeline(&source, origin).is_ok(),
-        }
-    }
-
     /// Take or give back a screen wake lock for `sender`.
     pub(super) fn change_wake_locks(
         &mut self,
@@ -564,16 +557,16 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         if acquire {
             *held += 1;
             self.screen_wake_lock_count += 1;
-            if self.screen_wake_lock_count == 1 &&
-                let Err(error) = self.wake_lock_provider.acquire(type_)
+            if self.screen_wake_lock_count == 1
+                && let Err(error) = self.wake_lock_provider.acquire(type_)
             {
                 warn!("Failed to acquire screen wake lock: {error}");
             }
         } else if *held > 0 {
             *held -= 1;
             self.screen_wake_lock_count -= 1;
-            if self.screen_wake_lock_count == 0 &&
-                let Err(error) = self.wake_lock_provider.release(type_)
+            if self.screen_wake_lock_count == 0
+                && let Err(error) = self.wake_lock_provider.release(type_)
             {
                 warn!("Failed to release screen wake lock: {error}");
             }
@@ -640,29 +633,25 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     /// browsing context, it made up the id.
     fn owns_child(&self, id: BrowsingContextId) -> ScriptClaim {
         let Some(context) = self.browsing_contexts.get(&id) else {
-            return Claim::New(id.namespace_id);
+            return Claim::Object(None, id.namespace_id);
         };
         match context
             .parent_pipeline_id
             .and_then(|parent| self.script_messages.senders.home(parent))
         {
-            Some(home) => Claim::Owned(Some(home.event_loop)),
+            Some(home) => Claim::Object(Some(home.event_loop), id.namespace_id),
             None => Claim::Fact(false),
         }
     }
 
     fn owns_port_router(&self, id: MessagePortRouterId) -> ScriptClaim {
-        match self.script_messages.port_routers.get(&id) {
-            Some(owner) => Claim::Owned(Some(*owner)),
-            None => Claim::New(id.namespace_id),
-        }
+        let owner = self.script_messages.port_routers.get(&id).copied();
+        Claim::Object(owner, id.namespace_id)
     }
 
     fn owns_broadcast_router(&self, id: BroadcastChannelRouterId) -> ScriptClaim {
-        match self.script_messages.broadcast_routers.get(&id) {
-            Some(owner) => Claim::Owned(Some(*owner)),
-            None => Claim::New(id.namespace_id),
-        }
+        let owner = self.script_messages.broadcast_routers.get(&id).copied();
+        Claim::Object(owner, id.namespace_id)
     }
 
     fn owns_animating_worker(&self, id: WorkerId) -> ScriptClaim {
@@ -680,16 +669,34 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         ports: impl IntoIterator<Item = &'a MessagePortId>,
     ) -> ScriptClaim {
         let holders = &self.script_messages.ports;
-        Claim::Fact(ports.into_iter().all(|port| holders.may_use(sender, *port)))
+        Claim::Fact(
+            ports
+                .into_iter()
+                .all(|port| holders.may_use(sender, *port, self.message_ports.contains_key(port))),
+        )
     }
 
-    /// Whether `sender` may send something to `port`: it has the other end.
-    fn may_send_to_port(&self, sender: ScriptEventLoopId, port: MessagePortId) -> ScriptClaim {
-        let peer = self
-            .message_ports
-            .get(&port)
-            .and_then(|info| info.entangled_with);
-        Claim::Fact(self.script_messages.ports.may_send_to(sender, port, peer))
+    /// Whether these ports are or were in `sender`. For answers about ports that may have been
+    /// sent on in the meantime; the handlers compare the state of the transfer.
+    fn held_ports<'a>(
+        &self,
+        sender: ScriptEventLoopId,
+        ports: impl IntoIterator<Item = &'a MessagePortId>,
+    ) -> ScriptClaim {
+        let holders = &self.script_messages.ports;
+        Claim::Fact(
+            ports
+                .into_iter()
+                .all(|port| holders.holds(sender, *port) || !self.message_ports.contains_key(port)),
+        )
+    }
+
+    /// In what role `sender` may send something to `port`.
+    fn port_sender(&self, sender: ScriptEventLoopId, port: MessagePortId) -> PortSender {
+        let info = self.message_ports.get(&port);
+        let peer = info.and_then(|info| info.entangled_with);
+        let ports = &self.script_messages.ports;
+        ports.may_send_to(sender, port, peer, info.is_some())
     }
 
     /// Claims of a message about a document that `source` wants to load instead of `replaced`.
@@ -704,8 +711,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let reads_files = self.pipeline_reads_files(source);
         match content_of_script_load(load_data, target, reads_files) {
             // The other fields are not used.
-            None if matches!(target, LoadTarget::Itself) &&
-                self.reloads_srcdoc(source, load_data) =>
+            None if matches!(target, LoadTarget::Itself)
+                && self.reloads_srcdoc(source, load_data) =>
             {
                 return;
             },
@@ -715,10 +722,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 None => Claim::Fact(false),
             }),
             Some(
-                LoadContent::Requested |
-                LoadContent::Creator |
-                LoadContent::Parent |
-                LoadContent::Blocked,
+                LoadContent::Requested
+                | LoadContent::Creator
+                | LoadContent::Parent
+                | LoadContent::Blocked,
             ) => {},
         }
         if let Some(creator) = load_data.creator_pipeline_id {
@@ -746,9 +753,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         } = load_info.info;
         claims.push(Claim::Pipeline(parent_pipeline_id));
         claims.push(self.owns_child(browsing_context_id));
-        claims.push(Claim::New(new_pipeline_id.namespace_id));
-        claims.push(Claim::Fact(
-            self.script_messages.senders.home(new_pipeline_id).is_none(),
+        claims.push(Claim::NewPipeline(
+            new_pipeline_id,
+            new_pipeline_id.namespace_id,
         ));
         claims.push(Claim::Fact(
             load_info
@@ -782,32 +789,32 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let mut claims = Vec::new();
         match message {
             // These are about the source only, or need no source.
-            Message::RegisterInterest(..) |
-            Message::UnregisterInterest(..) |
-            Message::ChangeRunningAnimationsState(..) |
-            Message::CreateCanvasPaintThread(..) |
-            Message::LoadFinished { .. } |
-            Message::AbortLoadUrl |
-            Message::JointSessionHistoryLength(..) |
-            Message::ActivateDocument |
-            Message::DiscardDocument |
-            Message::PipelineExited |
-            Message::RespondToScreenshotReadinessRequest(..) |
-            Message::AcquireWakeLock(..) |
-            Message::ReleaseWakeLock(..) |
-            Message::AddTupleToUpgradeInsecureNavigationsSet(..) |
-            Message::LogEntry(..) |
-            Message::RequestPipelineNamespace(..) => {},
+            Message::RegisterInterest(..)
+            | Message::UnregisterInterest(..)
+            | Message::ChangeRunningAnimationsState(..)
+            | Message::CreateCanvasPaintThread(..)
+            | Message::LoadFinished { .. }
+            | Message::AbortLoadUrl
+            | Message::JointSessionHistoryLength(..)
+            | Message::ActivateDocument
+            | Message::DiscardDocument
+            | Message::PipelineExited
+            | Message::RespondToScreenshotReadinessRequest(..)
+            | Message::AcquireWakeLock(..)
+            | Message::ReleaseWakeLock(..)
+            | Message::AddTupleToUpgradeInsecureNavigationsSet(..)
+            | Message::LogEntry(..)
+            | Message::RequestPipelineNamespace(..) => {},
             #[cfg(feature = "webgpu")]
             Message::RequestAdapter(..) | Message::GetWebGPUChan(..) => {},
 
             // These also name a URL of the source document, which their handlers check against
             // its site (`pipeline_may_claim_url`) or origin, or a key that only the event loop
             // of the source knows.
-            Message::NavigatedToFragment(..) |
-            Message::SetFinalUrl(..) |
-            Message::BroadcastStorageEvent(..) |
-            Message::MoveNavigation(..) => {},
+            Message::NavigatedToFragment(..)
+            | Message::SetFinalUrl(..)
+            | Message::BroadcastStorageEvent(..)
+            | Message::MoveNavigation(..) => {},
             Message::PushHistoryState(id, _) | Message::ReplaceHistoryState(id, _) => {
                 // Another event loop may have made up the current id, before a reload.
                 let is_current = self
@@ -825,28 +832,30 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 if let Some(url) = referrer_url(&creation.referrer) {
                     claims.push(Claim::Url(registered_domain_name(url)));
                 }
-                claims.push(Claim::Fact(match &creation.top_level_site {
-                    Some(Site::Tuple { host, .. }) => {
-                        self.pipeline_partition(source)
-                            .and_then(|partition| partition.top_site)
-                            .as_ref() ==
-                            Some(host)
-                    },
-                    Some(Site::Opaque(..)) | None => true,
+                claims.push(Claim::TopSite(match &creation.top_level_site {
+                    Some(Site::Tuple { host, .. }) => Some(host.clone()),
+                    Some(Site::Opaque(..)) | None => None,
                 }));
                 claims.push(self.may_use_ports(sender, &shipped_ports(message)));
                 claims.push(self.may_use_ports(sender, [&request.connection_id]));
             },
-            Message::ServiceWorkerStateUpdateDone(_, pipeline_id) |
-            Message::TitleChanged(pipeline_id, _) |
-            Message::MediaSessionEvent(pipeline_id, _) => {
+            Message::ServiceWorkerStateUpdateDone(_, pipeline_id)
+            | Message::TitleChanged(pipeline_id, _)
+            | Message::MediaSessionEvent(pipeline_id, _) => {
                 claims.push(Claim::Pipeline(*pipeline_id));
             },
             Message::ServiceWorkerAlgorithm(algorithm) => {
-                // The handler compares the storage key with the exact origin of the source.
+                let storage_key = match algorithm {
+                    ServiceWorkerAlgorithm::StartRegister(job)
+                    | ServiceWorkerAlgorithm::Unregister(job) => &job.storage_key,
+                    ServiceWorkerAlgorithm::MatchServiceWorkerRegistration {
+                        storage_key, ..
+                    } => storage_key,
+                };
+                claims.push(Claim::ExactOrigin(storage_key.clone()));
                 match algorithm {
-                    ServiceWorkerAlgorithm::StartRegister(job) |
-                    ServiceWorkerAlgorithm::Unregister(job) => {
+                    ServiceWorkerAlgorithm::StartRegister(job)
+                    | ServiceWorkerAlgorithm::Unregister(job) => {
                         claims.push(Claim::Fact(job.scope_url.origin() == job.storage_key));
                         claims.push(Claim::Fact(job.script_url.origin() == job.storage_key));
                         claims.push(Claim::Url(registered_domain_name(&job.referrer)));
@@ -875,10 +884,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 if let Some(router) = router {
                     claims.push(self.owns_port_router(*router));
                 }
-                claims.push(self.may_use_ports(sender, succeeded));
-                claims.push(self.may_use_ports(sender, failed.keys()));
-                let returned = failed.values().flat_map(|info| &info.port_message_queue);
-                claims.push(self.may_use_ports(sender, &ports_in_tasks(returned)));
+                claims.push(self.held_ports(sender, succeeded));
+                claims.push(self.held_ports(sender, failed.keys()));
+                claims.push(self.may_use_ports(sender, &shipped_ports(message)));
             },
             Message::NewMessagePort(router, port) => {
                 claims.push(self.owns_port_router(*router));
@@ -891,12 +899,12 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 claims.push(self.owns_port_router(*router));
             },
             Message::RerouteMessagePort(port, task) => {
-                claims.push(self.may_send_to_port(sender, *port));
                 claims.push(self.may_use_ports(sender, &ports_in(&task.data)));
-                // An event loop that had the port may send on what others sent to it.
-                if !self.script_messages.ports.may_use(sender, *port) {
-                    claims.push(origin_claim(&task.origin));
-                }
+                claims.push(match self.port_sender(sender, *port) {
+                    PortSender::Nobody => Claim::Fact(false),
+                    PortSender::Itself => origin_claim(&task.origin),
+                    PortSender::Forwards => Claim::Fact(true),
+                });
             },
             Message::MessagePortShipped(port) => {
                 claims.push(self.may_use_ports(sender, [port]));
@@ -907,38 +915,31 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             Message::DisentanglePorts(port, other) => {
                 claims.push(self.may_use_ports(sender, [port]));
                 if let Some(other) = other {
-                    claims.push(self.may_send_to_port(sender, *other));
+                    let role = self.port_sender(sender, *other);
+                    claims.push(Claim::Fact(role != PortSender::Nobody));
                 }
             },
 
             Message::NewBroadcastChannelRouter(router, _, origin) => {
                 claims.push(Claim::New(router.namespace_id));
-                claims.push(Claim::Fact(
-                    self.origin_is_of_source(sender, source, origin),
-                ));
+                claims.push(Claim::ExactOrigin(origin.clone()));
             },
-            Message::RemoveBroadcastChannelRouter(router, origin) |
-            Message::NewBroadcastChannelNameInRouter(router, _, origin) |
-            Message::RemoveBroadcastChannelNameInRouter(router, _, origin) => {
+            Message::RemoveBroadcastChannelRouter(router, origin)
+            | Message::NewBroadcastChannelNameInRouter(router, _, origin)
+            | Message::RemoveBroadcastChannelNameInRouter(router, _, origin) => {
                 claims.push(self.owns_broadcast_router(*router));
-                claims.push(Claim::Fact(
-                    self.origin_is_of_source(sender, source, origin),
-                ));
+                claims.push(Claim::ExactOrigin(origin.clone()));
             },
             Message::ScheduleBroadcast(router, message) => {
                 claims.push(self.owns_broadcast_router(*router));
-                claims.push(Claim::Fact(self.origin_is_of_source(
-                    sender,
-                    source,
-                    &message.origin,
-                )));
+                claims.push(Claim::ExactOrigin(message.origin.clone()));
                 // Nothing can be transferred to several receivers.
                 claims.push(Claim::Fact(ports_in(&message.data).is_empty()));
             },
 
-            Message::RegisterWorkerAnimationFrameProvider(worker, _) |
-            Message::UnregisterWorkerAnimationFrameProvider(worker) |
-            Message::ChangeWorkerAnimationFrameProviderState(worker, _) => {
+            Message::RegisterWorkerAnimationFrameProvider(worker, _)
+            | Message::UnregisterWorkerAnimationFrameProvider(worker)
+            | Message::ChangeWorkerAnimationFrameProviderState(worker, _) => {
                 claims.push(self.owns_animating_worker(*worker));
             },
 
@@ -947,16 +948,16 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     claims.push(self.owns_child(*child));
                 }
             },
-            Message::FocusRemoteBrowsingContext(target, _) |
-            Message::GetTopForBrowsingContext(target, _) |
-            Message::GetChildBrowsingContextCount(target, _) |
-            Message::GetChildBrowsingContextId(target, _, _) => {
+            Message::FocusRemoteBrowsingContext(target, _)
+            | Message::GetTopForBrowsingContext(target, _)
+            | Message::GetChildBrowsingContextCount(target, _)
+            | Message::GetChildBrowsingContextId(target, _, _) => {
                 claims.push(self.reach_browsing_context(*target));
             },
-            Message::GetBrowsingContextInfo(target, _) |
-            Message::GetDocumentOrigin(target, _) |
-            Message::IsCurrentlyFullyActive(target, _) |
-            Message::GetDocumentOriginDetails(target, _) => {
+            Message::GetBrowsingContextInfo(target, _)
+            | Message::GetDocumentOrigin(target, _)
+            | Message::IsCurrentlyFullyActive(target, _)
+            | Message::GetDocumentOriginDetails(target, _) => {
                 claims.push(self.reach_pipeline(*target));
             },
 
@@ -1042,10 +1043,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             // Same condition as `ServoInternals::is_servo_internal`.
             Message::ReportMemory(..) | Message::TriggerGarbageCollection => {
                 claims.push(Claim::Fact(
-                    pref!(expose_servointernals_globally) ||
-                        self.pipelines.get(&source).is_some_and(|pipeline| {
-                            (pipeline.url.scheme() == "about" && pipeline.url.path() == "memory") ||
-                                self.privileged_urls.contains(&pipeline.url)
+                    pref!(expose_servointernals_globally)
+                        || self.pipelines.get(&source).is_some_and(|pipeline| {
+                            (pipeline.url.scheme() == "about" && pipeline.url.path() == "memory")
+                                || self.privileged_urls.contains(&pipeline.url)
                         }),
                 ));
             },
@@ -1076,18 +1077,26 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let facts = match self.script_messages.worker_origins.get(&sender) {
             Some(origin) => SourceFacts {
                 granted: origin_registered_domain_name(origin),
+                origin: Some(origin.clone()),
+                top: None,
                 url: None,
                 group: None,
             },
-            None => SourceFacts {
-                granted: self
-                    .pipeline_partition(*source)
-                    .and_then(|partition| partition.site),
-                url: self
-                    .pipelines
-                    .get(source)
-                    .and_then(|pipeline| registered_domain_name(&pipeline.url)),
-                group: self.group_of(context.0),
+            None => {
+                let partition = self.pipeline_partition(*source);
+                let (granted, top) = partition
+                    .map(|partition| (partition.site, partition.top_site))
+                    .unwrap_or_default();
+                SourceFacts {
+                    granted,
+                    origin: self.pipeline_origin(*source),
+                    top,
+                    url: self
+                        .pipelines
+                        .get(source)
+                        .and_then(|pipeline| registered_domain_name(&pipeline.url)),
+                    group: self.group_of(context.0),
+                }
             },
         };
         let claims = self.script_message_claims(sender, *source, context, message);
@@ -1128,9 +1137,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             },
             Message::MessagePortShipped(port) => {
                 if let Some(clients) = state.service_worker_clients.get(&sender) {
-                    state.ports.post(sender, *port);
                     for client in clients {
-                        state.ports.deliver(*client, *port);
+                        state.ports.post(sender, *port);
+                        state.ports.deliver(*client, *port, true);
                     }
                 }
             },
@@ -1153,21 +1162,21 @@ fn message_class(message: &ScriptToConstellationMessage) -> MessageClass {
     use ScriptToConstellationMessage as Message;
     match message {
         Message::LogEntry(..) | Message::RequestPipelineNamespace(..) => MessageClass::Sourceless,
-        Message::CompleteMessagePortTransfer(..) |
-        Message::MessagePortTransferResult(..) |
-        Message::NewMessagePort(..) |
-        Message::NewMessagePortRouter(..) |
-        Message::RemoveMessagePortRouter(..) |
-        Message::RerouteMessagePort(..) |
-        Message::MessagePortShipped(..) |
-        Message::EntanglePorts(..) |
-        Message::DisentanglePorts(..) |
-        Message::NewBroadcastChannelRouter(..) |
-        Message::RemoveBroadcastChannelRouter(..) |
-        Message::NewBroadcastChannelNameInRouter(..) |
-        Message::RemoveBroadcastChannelNameInRouter(..) |
-        Message::ScheduleBroadcast(..) |
-        Message::CreateCanvasPaintThread(..) => MessageClass::AnySender,
+        Message::CompleteMessagePortTransfer(..)
+        | Message::MessagePortTransferResult(..)
+        | Message::NewMessagePort(..)
+        | Message::NewMessagePortRouter(..)
+        | Message::RemoveMessagePortRouter(..)
+        | Message::RerouteMessagePort(..)
+        | Message::MessagePortShipped(..)
+        | Message::EntanglePorts(..)
+        | Message::DisentanglePorts(..)
+        | Message::NewBroadcastChannelRouter(..)
+        | Message::RemoveBroadcastChannelRouter(..)
+        | Message::NewBroadcastChannelNameInRouter(..)
+        | Message::RemoveBroadcastChannelNameInRouter(..)
+        | Message::ScheduleBroadcast(..)
+        | Message::CreateCanvasPaintThread(..) => MessageClass::AnySender,
         #[cfg(feature = "webgpu")]
         Message::RequestAdapter(..) | Message::GetWebGPUChan(..) => MessageClass::AnySender,
         _ => MessageClass::Documents,

@@ -23,11 +23,11 @@
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
+use vstd::laws_eq::obeys_concrete_eq;
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::obeys_key_model;
-#[cfg(verus_keep_ghost)]
-use vstd::laws_eq::obeys_concrete_eq;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::{hash_map_inv, hash_set_inv};
 
@@ -1173,9 +1173,14 @@ pub enum MessageClass {
 
 /// What a message says or names besides its source, in terms of what the constellation knows.
 /// The constellation reduces each message to a list of these.
-pub enum Claim<L, P, N, S, G> {
+pub enum Claim<L, P, N, S, G, O> {
     /// Speaks for or changes this pipeline.
     Pipeline(P),
+    /// Makes this pipeline, with an id in this namespace.
+    NewPipeline(P, N),
+    /// Speaks for or changes an object of this owner, with an id in this namespace; no owner:
+    /// the message makes the object.
+    Object(Option<L>, N),
     /// Speaks for or changes another object, which this sender owns; `None`: there is no such.
     Owned(Option<L>),
     /// The sender made up an id in this namespace.
@@ -1185,6 +1190,10 @@ pub enum Claim<L, P, N, S, G> {
     Reach(Option<G>),
     /// Site of an origin that the sender says it acts for; `None` is opaque.
     Origin(Option<S>),
+    /// The very origin that the sender says it acts for. Opaque ones never pass.
+    ExactOrigin(O),
+    /// Top-level site that the sender says it is under; `None` is opaque.
+    TopSite(Option<S>),
     /// Site of a URL that the sender says its document has (referrers).
     Url(Option<S>),
     /// Any other comparison that the constellation made itself.
@@ -1192,9 +1201,13 @@ pub enum Claim<L, P, N, S, G> {
 }
 
 /// What the constellation knows about the source pipeline.
-pub struct SourceFacts<S, G> {
+pub struct SourceFacts<S, G, O> {
     /// The site its channels were granted; `None` is opaque.
     pub granted: Option<S>,
+    /// The origin of its document, of that site; `None` is opaque.
+    pub origin: Option<O>,
+    /// The top-level site its channels were granted; `None` is opaque.
+    pub top: Option<S>,
     /// Site of the URL it was made for.
     pub url: Option<S>,
     /// Its browsing context group.
@@ -1244,20 +1257,26 @@ impl<L, P, N, C> SendersView<L, P, N, C> {
         }
     }
 
-    pub open spec fn claim_ok<S, G>(self, el: L, source: SourceFacts<S, G>, claim: Claim<L, P, N, S, G>) -> bool {
+    pub open spec fn claim_ok<S, G, O>(self, el: L, source: SourceFacts<S, G, O>, claim: Claim<L, P, N, S, G, O>) -> bool {
         match claim {
             Claim::Pipeline(p) => self.homes.contains_key(p) && self.homes[p].event_loop == el,
+            Claim::NewPipeline(p, n) => !self.homes.contains_key(p)
+                && self.namespaces.contains_key(n) && self.namespaces[n] == el,
+            Claim::Object(owner, n) => owner == Some(el)
+                || (owner is None && self.namespaces.contains_key(n) && self.namespaces[n] == el),
             Claim::Owned(owner) => owner is None || owner == Some(el),
             Claim::New(n) => self.namespaces.contains_key(n) && self.namespaces[n] == el,
             Claim::Reach(group) => group is None || group == source.group,
             Claim::Origin(site) => site is None || site == source.granted,
+            Claim::ExactOrigin(origin) => source.origin == Some(origin),
+            Claim::TopSite(site) => site is None || site == source.top,
             Claim::Url(site) => site is None || site == source.granted || site == source.url,
             Claim::Fact(holds) => holds,
         }
     }
 
-    pub open spec fn admits<S, G>(self, el: L, pipeline: P, class: MessageClass, source: SourceFacts<S, G>,
-        claims: Seq<Claim<L, P, N, S, G>>) -> bool {
+    pub open spec fn admits<S, G, O>(self, el: L, pipeline: P, class: MessageClass, source: SourceFacts<S, G, O>,
+        claims: Seq<Claim<L, P, N, S, G, O>>) -> bool {
         &&& self.source_ok(el, pipeline, class)
         &&& forall|i: int| 0 <= i < claims.len() ==> self.claim_ok(el, source, #[trigger] claims[i])
     }
@@ -1493,12 +1512,20 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
             assert forall|o: L, k: int| self.senders@.contains_key(o) && 0 <= k < self.senders@[o].pipelines@.len()
                 implies self.homes@.contains_key(#[trigger] self.senders@[o].pipelines@[k])
                     && self.homes@[self.senders@[o].pipelines@[k]].event_loop == o by {
+                assert(o != el && old(self).senders@.contains_key(o));
                 assert(old(self).senders@[o].pipelines@[k] == self.senders@[o].pipelines@[k]);
+                let p = self.senders@[o].pipelines@[k];
+                assert(old(self).homes@.contains_key(p) && old(self).homes@[p].event_loop == o);
+                assert(self.homes == homes && homes@.contains_key(p));
             }
             assert forall|o: L, k: int| self.senders@.contains_key(o) && 0 <= k < self.senders@[o].namespaces@.len()
                 implies self.namespaces@.contains_key(#[trigger] self.senders@[o].namespaces@[k])
                     && self.namespaces@[self.senders@[o].namespaces@[k]] == o by {
+                assert(o != el && old(self).senders@.contains_key(o));
                 assert(old(self).senders@[o].namespaces@[k] == self.senders@[o].namespaces@[k]);
+                let n = self.senders@[o].namespaces@[k];
+                assert(old(self).namespaces@.contains_key(n) && old(self).namespaces@[n] == o);
+                assert(self.namespaces@.contains_key(n));
             }
         }
     }
@@ -1540,8 +1567,19 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
         }
     }
 
-    fn claim_holds<S: PartialEq, G: PartialEq>(&self, el: L, source: &SourceFacts<S, G>, claim: &Claim<L, P, N, S, G>) -> (r: bool)
-        requires lawful_ids::<L, P, N>(), obeys_concrete_eq::<S>(), obeys_concrete_eq::<G>(), self.wf(),
+    fn makes_ids_in(&self, el: L, namespace: &N) -> (r: bool)
+        requires lawful_ids::<L, P, N>(), self.wf(),
+        ensures r == (self.view().namespaces.contains_key(*namespace) && self.view().namespaces[*namespace] == el),
+    {
+        proof { reveal(obeys_concrete_eq); }
+        match self.namespaces.get(namespace) {
+            Some(owner) => owner.eq(&el),
+            None => false,
+        }
+    }
+
+    fn claim_holds<S: PartialEq, G: PartialEq, O: PartialEq>(&self, el: L, source: &SourceFacts<S, G, O>, claim: &Claim<L, P, N, S, G, O>) -> (r: bool)
+        requires lawful_ids::<L, P, N>(), obeys_concrete_eq::<S>(), obeys_concrete_eq::<G>(), obeys_concrete_eq::<O>(), self.wf(),
         ensures r == self.view().claim_ok(el, *source, *claim),
     {
         proof { reveal(obeys_concrete_eq); }
@@ -1554,12 +1592,20 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
                 Some(owner) => owner.eq(&el),
                 None => true,
             },
-            Claim::New(namespace) => match self.namespaces.get(namespace) {
+            Claim::New(namespace) => self.makes_ids_in(el, namespace),
+            Claim::NewPipeline(pipeline, namespace) =>
+                !self.homes.contains_key(pipeline) && self.makes_ids_in(el, namespace),
+            Claim::Object(owner, namespace) => match owner {
                 Some(owner) => owner.eq(&el),
-                None => false,
+                None => self.makes_ids_in(el, namespace),
             },
             Claim::Reach(group) => group.is_none() || same_site(group, &source.group),
             Claim::Origin(site) => site.is_none() || same_site(site, &source.granted),
+            Claim::ExactOrigin(origin) => match &source.origin {
+                Some(own) => origin.eq(own),
+                None => false,
+            },
+            Claim::TopSite(site) => site.is_none() || same_site(site, &source.top),
             Claim::Url(site) => site.is_none() || same_site(site, &source.granted) || same_site(site, &source.url),
             Claim::Fact(holds) => *holds,
         }
@@ -1567,9 +1613,9 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
 
     /// Whether the constellation acts on a message that arrived on the channel of `el` and
     /// claims to come from `pipeline`. All or nothing: one bad claim refuses the message.
-    pub fn admits<S: PartialEq, G: PartialEq>(&self, el: L, pipeline: P, class: MessageClass,
-        source: &SourceFacts<S, G>, claims: &Vec<Claim<L, P, N, S, G>>) -> (r: bool)
-        requires lawful_ids::<L, P, N>(), obeys_concrete_eq::<S>(), obeys_concrete_eq::<G>(), self.wf(),
+    pub fn admits<S: PartialEq, G: PartialEq, O: PartialEq>(&self, el: L, pipeline: P, class: MessageClass,
+        source: &SourceFacts<S, G, O>, claims: &Vec<Claim<L, P, N, S, G, O>>) -> (r: bool)
+        requires lawful_ids::<L, P, N>(), obeys_concrete_eq::<S>(), obeys_concrete_eq::<G>(), obeys_concrete_eq::<O>(), self.wf(),
         ensures r == self.view().admits(el, pipeline, class, *source, claims@),
     {
         let known = match class {
@@ -1581,7 +1627,7 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
         while i < claims.len()
             invariant
                 0 <= i <= claims@.len(),
-                lawful_ids::<L, P, N>(), obeys_concrete_eq::<S>(), obeys_concrete_eq::<G>(), self.wf(),
+                lawful_ids::<L, P, N>(), obeys_concrete_eq::<S>(), obeys_concrete_eq::<G>(), obeys_concrete_eq::<O>(), self.wf(),
                 forall|k: int| 0 <= k < i ==> self.view().claim_ok(el, *source, #[trigger] claims@[k]),
             decreases claims@.len() - i,
         {
@@ -1597,29 +1643,34 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> Scr
 
 /// No event loop but its home can speak for a pipeline, whatever it sends: neither as the source
 /// nor by naming it. Workers can as a source only if its document connected to them.
-pub proof fn lemma_only_home_speaks_for_pipeline<L, P, N, C, S, G>(
+pub proof fn lemma_only_home_speaks_for_pipeline<L, P, N, C, S, G, O>(
     s: SendersView<L, P, N, C>, home: L, sender: L, victim: P, pipeline: P, class: MessageClass,
-    source: SourceFacts<S, G>, claims: Seq<Claim<L, P, N, S, G>>, i: int)
+    source: SourceFacts<S, G, O>, claims: Seq<Claim<L, P, N, S, G, O>>, i: int)
     requires
         s.homes.contains_key(victim), s.homes[victim].event_loop == home, sender != home,
         s.admits(sender, pipeline, class, source, claims),
     ensures
         pipeline == victim && !(class is Sourceless) ==>
             class is AnySender && s.workers.contains_key(sender) && s.workers[sender].contains_key(victim),
-        0 <= i < claims.len() ==> claims[i] != Claim::<L, P, N, S, G>::Pipeline(victim)
-            && claims[i] != Claim::<L, P, N, S, G>::Owned(Some(home)),
+        0 <= i < claims.len() ==> claims[i] != Claim::<L, P, N, S, G, O>::Pipeline(victim)
+            && !(claims[i] is NewPipeline && claims[i]->NewPipeline_0 == victim)
+            && !(claims[i] is Object && claims[i]->Object_0 == Some(home))
+            && claims[i] != Claim::<L, P, N, S, G, O>::Owned(Some(home)),
 {
     if 0 <= i < claims.len() { assert(s.claim_ok(sender, source, claims[i])); }
 }
 
-/// An accepted origin is opaque or of the site that the source pipeline was granted, and a
-/// referrer is that or of the site of its own URL.
-pub proof fn lemma_admitted_origin_is_granted<L, P, N, C, S, G>(
+/// An accepted origin is opaque or of the site that the source pipeline was granted, or, where
+/// that matters, the very origin of its document; a top-level site is the granted one; and a
+/// referrer is of the granted site or of that of its own URL.
+pub proof fn lemma_admitted_origin_is_granted<L, P, N, C, S, G, O>(
     s: SendersView<L, P, N, C>, sender: L, pipeline: P, class: MessageClass,
-    source: SourceFacts<S, G>, claims: Seq<Claim<L, P, N, S, G>>, i: int)
+    source: SourceFacts<S, G, O>, claims: Seq<Claim<L, P, N, S, G, O>>, i: int)
     requires s.admits(sender, pipeline, class, source, claims), 0 <= i < claims.len(),
     ensures
         claims[i] is Origin && claims[i]->Origin_0 is Some ==> claims[i]->Origin_0 == source.granted,
+        claims[i] is ExactOrigin ==> source.origin == Some(claims[i]->ExactOrigin_0),
+        claims[i] is TopSite && claims[i]->TopSite_0 is Some ==> claims[i]->TopSite_0 == source.top,
         claims[i] is Url && claims[i]->Url_0 is Some ==>
             claims[i]->Url_0 == source.granted || claims[i]->Url_0 == source.url,
         claims[i] is Reach && claims[i]->Reach_0 is Some ==> claims[i]->Reach_0 == source.group,
@@ -1627,16 +1678,37 @@ pub proof fn lemma_admitted_origin_is_granted<L, P, N, C, S, G>(
     assert(s.claim_ok(sender, source, claims[i]));
 }
 
+/// Whether a claim says that the sender makes ids in namespace `n`.
+pub open spec fn makes_id_in<L, P, N, S, G, O>(claim: Claim<L, P, N, S, G, O>, n: N) -> bool {
+    match claim {
+        Claim::New(m) => m == n,
+        Claim::NewPipeline(_, m) => m == n,
+        Claim::Object(owner, m) => owner is None && m == n,
+        _ => false,
+    }
+}
+
 /// Ids that two senders made up are never equal: they are in different namespaces. So one
 /// cannot take an id before the other uses it.
-pub proof fn lemma_new_ids_are_disjoint<L, P, N, C, S, G>(
-    s: SendersView<L, P, N, C>, a: L, b: L, n: N, m: N, sa: SourceFacts<S, G>, sb: SourceFacts<S, G>)
+pub proof fn lemma_new_ids_are_disjoint<L, P, N, C, S, G, O>(
+    s: SendersView<L, P, N, C>, a: L, b: L, n: N, m: N, sa: SourceFacts<S, G, O>, sb: SourceFacts<S, G, O>,
+    ca: Claim<L, P, N, S, G, O>, cb: Claim<L, P, N, S, G, O>)
     requires
         a != b,
-        s.claim_ok(a, sa, Claim::<L, P, N, S, G>::New(n)),
-        s.claim_ok(b, sb, Claim::<L, P, N, S, G>::New(m)),
+        s.claim_ok(a, sa, ca), makes_id_in(ca, n),
+        s.claim_ok(b, sb, cb), makes_id_in(cb, m),
     ensures n != m,
 {
+}
+
+/// Whether a message from `postMessage` may be sent to the event loop of the target document.
+/// `intended`: the `targetOrigin`, `None` if any; `actual`: the document's origin, `None` if
+/// opaque.
+pub fn may_post_to<O: PartialEq>(intended: &Option<O>, actual: &Option<O>) -> (r: bool)
+    requires obeys_concrete_eq::<O>(),
+    ensures r == (intended is None || intended == actual),
+{
+    intended.is_none() || same_site(intended, actual)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1644,9 +1716,12 @@ pub proof fn lemma_new_ids_are_disjoint<L, P, N, C, S, G>(
 
 /// Who may use a port.
 pub struct PortRecord<L> {
-    /// Made the port, or was sent it.
+    /// Where the port is: it was made there, or the last message with it was delivered there.
+    /// More than one only after a service worker sent it.
+    users: HashSet<L>,
+    /// Everywhere the port is or was. These forward what still arrives there for the port.
     holders: HashSet<L>,
-    /// Whether a holder put the port into a message to another event loop.
+    /// A user put the port into a message that has not been delivered.
     posted: bool,
 }
 
@@ -1657,40 +1732,53 @@ pub struct PortHolders<L, P> {
 /// Abstract state of one port.
 #[cfg(verus_keep_ghost)]
 pub ghost struct PortView<L> {
+    pub users: Set<L>,
     pub holders: Set<L>,
     pub posted: bool,
+}
+
+pub open spec fn port_used<L, P>(ports: Map<P, PortView<L>>, el: L, port: P) -> bool {
+    ports.contains_key(port) && ports[port].users.contains(el)
 }
 
 pub open spec fn port_held<L, P>(ports: Map<P, PortView<L>>, el: L, port: P) -> bool {
     ports.contains_key(port) && ports[port].holders.contains(el)
 }
 
+pub open spec fn new_port<L>(el: L) -> PortView<L> {
+    PortView { users: Set::empty().insert(el), holders: Set::empty().insert(el), posted: false }
+}
+
 pub open spec fn port_create<L, P>(ports: Map<P, PortView<L>>, el: L, port: P) -> Map<P, PortView<L>> {
-    if ports.contains_key(port) { ports } else {
-        ports.insert(port, PortView { holders: Set::empty().insert(el), posted: false })
-    }
+    if ports.contains_key(port) { ports } else { ports.insert(port, new_port(el)) }
 }
 
 pub open spec fn port_post<L, P>(ports: Map<P, PortView<L>>, el: L, port: P) -> Map<P, PortView<L>> {
-    if !port_held(ports, el, port) { ports } else {
+    if !port_used(ports, el, port) { ports } else {
         ports.insert(port, PortView { posted: true, ..ports[port] })
     }
 }
 
-pub open spec fn port_deliver<L, P>(ports: Map<P, PortView<L>>, el: L, port: P) -> Map<P, PortView<L>> {
+pub open spec fn port_deliver<L, P>(ports: Map<P, PortView<L>>, el: L, port: P, shared: bool) -> Map<P, PortView<L>> {
     if !ports.contains_key(port) || !ports[port].posted { ports } else {
-        ports.insert(port, PortView { holders: ports[port].holders.insert(el), ..ports[port] })
+        ports.insert(port, PortView {
+            users: (if shared { ports[port].users } else { Set::empty() }).insert(el),
+            holders: ports[port].holders.insert(el),
+            posted: false,
+        })
     }
 }
 
 impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy> PortHolders<L, P> {
     pub closed spec fn view(&self) -> Map<P, PortView<L>> {
-        self.ports@.map_values(|r: PortRecord<L>| PortView { holders: r.holders@, posted: r.posted })
+        self.ports@.map_values(|r: PortRecord<L>|
+            PortView { users: r.users@, holders: r.holders@, posted: r.posted })
     }
 
     pub closed spec fn wf(&self) -> bool {
         &&& hash_map_inv(&self.ports)
-        &&& forall|p: P| #[trigger] self.ports@.contains_key(p) ==> hash_set_inv(&self.ports@[p].holders)
+        &&& forall|p: P| #[trigger] self.ports@.contains_key(p) ==>
+            hash_set_inv(&self.ports@[p].users) && hash_set_inv(&self.ports@[p].holders)
     }
 
     pub fn new() -> (r: Self)
@@ -1707,37 +1795,46 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy> PortHolders<L, P> {
         ensures final(self).wf(), final(self).view() == port_create(old(self).view(), el, port),
     {
         if !self.ports.contains_key(&port) {
+            let mut users = HashSet::new();
+            users.insert(el);
             let mut holders = HashSet::new();
             holders.insert(el);
-            self.ports.insert(port, PortRecord { holders, posted: false });
+            self.ports.insert(port, PortRecord { users, holders, posted: false });
         }
         proof { assert(self.view() =~= port_create(old(self).view(), el, port)); }
     }
 
-    /// `el` sent a message that contains `port` towards another event loop.
+    /// `el` sent a message that contains `port` towards another event loop. It can be delivered
+    /// once.
     pub fn post(&mut self, el: L, port: P)
         requires lawful_port_ids::<L, P>(), old(self).wf(),
         ensures final(self).wf(), final(self).view() == port_post(old(self).view(), el, port),
     {
         if let Some(record) = self.ports.remove(&port) {
-            let posted = record.posted || record.holders.contains(&el);
-            self.ports.insert(port, PortRecord { holders: record.holders, posted });
+            let posted = record.posted || record.users.contains(&el);
+            self.ports.insert(port, PortRecord { users: record.users, holders: record.holders, posted });
         }
         proof { assert(self.view() =~= port_post(old(self).view(), el, port)); }
     }
 
-    /// A message that contains `port` is about to be delivered to `el`.
-    pub fn deliver(&mut self, el: L, port: P)
+    /// A message that contains `port` is about to be delivered to `el`, which gets the port
+    /// from its users. `shared`: they may use it, too, since nobody knows which one gets it.
+    pub fn deliver(&mut self, el: L, port: P, shared: bool)
         requires lawful_port_ids::<L, P>(), old(self).wf(),
-        ensures final(self).wf(), final(self).view() == port_deliver(old(self).view(), el, port),
+        ensures final(self).wf(), final(self).view() == port_deliver(old(self).view(), el, port, shared),
     {
         if let Some(record) = self.ports.remove(&port) {
-            let posted = record.posted;
-            let mut holders = record.holders;
-            if posted { holders.insert(el); }
-            self.ports.insert(port, PortRecord { holders, posted });
+            if record.posted {
+                let mut users = if shared { record.users } else { HashSet::new() };
+                users.insert(el);
+                let mut holders = record.holders;
+                holders.insert(el);
+                self.ports.insert(port, PortRecord { users, holders, posted: false });
+            } else {
+                self.ports.insert(port, record);
+            }
         }
-        proof { assert(self.view() =~= port_deliver(old(self).view(), el, port)); }
+        proof { assert(self.view() =~= port_deliver(old(self).view(), el, port, shared)); }
     }
 
     pub fn remove(&mut self, port: P)
@@ -1748,7 +1845,21 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy> PortHolders<L, P> {
         proof { assert(self.view() =~= old(self).view().remove(port)); }
     }
 
-    fn holds(&self, el: L, port: P) -> (r: bool)
+    /// Whether `el` may move, close or entangle `port`: it is in that loop. `exists`: whether
+    /// the constellation has any other state for this port. If neither, the port was closed; it
+    /// may still be named, which has no effect ([`lemma_closed_port_is_inert`]).
+    pub fn may_use(&self, el: L, port: P, exists: bool) -> (r: bool)
+        requires lawful_port_ids::<L, P>(), self.wf(),
+        ensures r == (if self.view().contains_key(port) { port_used(self.view(), el, port) } else { !exists }),
+    {
+        match self.ports.get(&port) {
+            Some(record) => record.users.contains(&el),
+            None => !exists,
+        }
+    }
+
+    /// Whether `el` is or was where `port` is.
+    pub fn holds(&self, el: L, port: P) -> (r: bool)
         requires lawful_port_ids::<L, P>(), self.wf(),
         ensures r == port_held(self.view(), el, port),
     {
@@ -1758,26 +1869,43 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy> PortHolders<L, P> {
         }
     }
 
-    /// Whether `el` may move, close or entangle `port`: it is or was in that loop. A port that
-    /// does not exist (any more) may be named, that has no effect.
-    pub fn may_use(&self, el: L, port: P) -> (r: bool)
+    /// Whether `el` may send a message to `port`, whose other end is `peer`: it has the other
+    /// end, or forwards what others sent to `port` when that was in `el`.
+    pub fn may_send_to(&self, el: L, port: P, peer: Option<P>, exists: bool) -> (r: PortSender)
         requires lawful_port_ids::<L, P>(), self.wf(),
-        ensures r == (!self.view().contains_key(port) || port_held(self.view(), el, port)),
+        ensures r == port_sender_spec(self.view(), el, port, peer, exists),
     {
-        !self.ports.contains_key(&port) || self.holds(el, port)
-    }
-
-    /// Whether `el` may send a message to `port`, whose other end is `peer`.
-    pub fn may_send_to(&self, el: L, port: P, peer: Option<P>) -> (r: bool)
-        requires lawful_port_ids::<L, P>(), self.wf(),
-        ensures r == (!self.view().contains_key(port) || port_held(self.view(), el, port)
-            || (peer is Some && port_held(self.view(), el, peer.unwrap()))),
-    {
-        self.may_use(el, port) || match peer {
-            Some(peer) => self.holds(el, peer),
+        let has_peer = match &peer {
+            Some(peer) => match self.ports.get(peer) {
+                Some(record) => record.users.contains(&el),
+                None => false,
+            },
             None => false,
+        };
+        if has_peer { return PortSender::Itself; }
+        match self.ports.get(&port) {
+            Some(record) => if record.holders.contains(&el) { PortSender::Forwards } else { PortSender::Nobody },
+            None => if exists { PortSender::Nobody } else { PortSender::Forwards },
         }
     }
+}
+
+/// In what role an event loop may send to a port.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PortSender {
+    /// It must not.
+    Nobody,
+    /// In its own name: it has the other end.
+    Itself,
+    /// Only what others sent; it cannot be checked who.
+    Forwards,
+}
+
+pub open spec fn port_sender_spec<L, P>(
+    ports: Map<P, PortView<L>>, el: L, port: P, peer: Option<P>, exists: bool) -> PortSender {
+    if peer is Some && port_used(ports, el, peer.unwrap()) { PortSender::Itself }
+    else if port_held(ports, el, port) || (!ports.contains_key(port) && !exists) { PortSender::Forwards }
+    else { PortSender::Nobody }
 }
 
 /// One step on the ports of the constellation: what an event loop asked for, or a delivery.
@@ -1785,34 +1913,43 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy> PortHolders<L, P> {
 pub ghost enum PortStep<L, P> {
     Create(L, P),
     Post(L, P),
-    Deliver(L, P),
+    Deliver(L, P, bool),
+    Remove(P),
+}
+
+pub open spec fn port_step<L, P>(ports: Map<P, PortView<L>>, step: PortStep<L, P>) -> Map<P, PortView<L>> {
+    match step {
+        PortStep::Create(el, p) => port_create(ports, el, p),
+        PortStep::Post(el, p) => port_post(ports, el, p),
+        PortStep::Deliver(el, p, shared) => port_deliver(ports, el, p, shared),
+        PortStep::Remove(p) => ports.remove(p),
+    }
 }
 
 pub open spec fn port_run<L, P>(ports: Map<P, PortView<L>>, steps: Seq<PortStep<L, P>>) -> Map<P, PortView<L>>
     decreases steps.len(),
 {
-    if steps.len() == 0 { ports } else {
-        let before = port_run(ports, steps.drop_last());
-        match steps.last() {
-            PortStep::Create(el, p) => port_create(before, el, p),
-            PortStep::Post(el, p) => port_post(before, el, p),
-            PortStep::Deliver(el, p) => port_deliver(before, el, p),
-        }
-    }
+    if steps.len() == 0 { ports } else { port_step(port_run(ports, steps.drop_last()), steps.last()) }
 }
 
-/// A port that `owner` alone holds and never sends away stays its own, whatever other loops
-/// create or post and whatever is delivered to them.
+/// Ids are made in the namespace of one sender, so `owner` alone can create `port`.
+pub open spec fn only_created_by<L, P>(steps: Seq<PortStep<L, P>>, owner: L, port: P) -> bool {
+    forall|i: int| 0 <= i < steps.len() && (#[trigger] steps[i]) is Create && steps[i]->Create_1 == port
+        ==> steps[i]->Create_0 == owner
+}
+
+/// A port that `owner` made and never sends away stays its own, whatever other loops create or
+/// post, whatever is delivered to them, and also if ports are closed and made again.
 pub proof fn lemma_unsent_port_stays_private<L, P>(
     ports: Map<P, PortView<L>>, steps: Seq<PortStep<L, P>>, owner: L, other: L, port: P)
     requires
-        ports.contains_key(port),
-        ports[port] == (PortView { holders: Set::empty().insert(owner), posted: false }),
+        !ports.contains_key(port) || ports[port] == new_port(owner),
+        only_created_by(steps, owner, port),
         forall|i: int| 0 <= i < steps.len() ==> #[trigger] steps[i] != PortStep::Post(owner, port),
         other != owner,
     ensures
-        port_run(ports, steps).contains_key(port),
-        port_run(ports, steps)[port] == ports[port],
+        port_run(ports, steps).contains_key(port) ==> port_run(ports, steps)[port] == new_port(owner),
+        !port_used(port_run(ports, steps), other, port),
         !port_held(port_run(ports, steps), other, port),
     decreases steps.len(),
 {
@@ -1821,30 +1958,73 @@ pub proof fn lemma_unsent_port_stays_private<L, P>(
         assert forall|i: int| 0 <= i < before.len() implies #[trigger] before[i] != PortStep::Post(owner, port) by {
             assert(before[i] == steps[i]);
         }
+        assert forall|i: int| 0 <= i < before.len() && (#[trigger] before[i]) is Create && before[i]->Create_1 == port
+            implies before[i]->Create_0 == owner by { assert(before[i] == steps[i]); }
         lemma_unsent_port_stays_private(ports, before, owner, other, port);
         assert(steps.last() == steps[steps.len() - 1]);
     }
 }
 
-/// A loop holds an existing port only if it already did, or if a message with it was delivered
-/// to that loop.
+/// A loop uses, or ever held, a port only if it already did, made the port, or got a message
+/// with it.
 pub proof fn lemma_port_held_only_by_delivery<L, P>(
     ports: Map<P, PortView<L>>, steps: Seq<PortStep<L, P>>, el: L, port: P)
     requires
-        ports.contains_key(port), !port_held(ports, el, port),
-        forall|i: int| 0 <= i < steps.len() ==> #[trigger] steps[i] != PortStep::Deliver(el, port),
-    ensures port_run(ports, steps).contains_key(port), !port_held(port_run(ports, steps), el, port),
+        !port_held(ports, el, port), !port_used(ports, el, port),
+        forall|i: int| 0 <= i < steps.len() ==> #[trigger] steps[i] != PortStep::Create(el, port)
+            && steps[i] != PortStep::Deliver(el, port, false) && steps[i] != PortStep::Deliver(el, port, true),
+    ensures
+        !port_held(port_run(ports, steps), el, port),
+        !port_used(port_run(ports, steps), el, port),
     decreases steps.len(),
 {
     if steps.len() > 0 {
         let before = steps.drop_last();
-        assert forall|i: int| 0 <= i < before.len() implies #[trigger] before[i] != PortStep::Deliver(el, port) by {
+        assert forall|i: int| 0 <= i < before.len() implies #[trigger] before[i] != PortStep::Create(el, port)
+            && before[i] != PortStep::Deliver(el, port, false) && before[i] != PortStep::Deliver(el, port, true) by {
             assert(before[i] == steps[i]);
         }
         lemma_port_held_only_by_delivery(ports, before, el, port);
         assert(steps.last() == steps[steps.len() - 1]);
     }
 }
+
+/// Once a posted port was delivered to `el`, no other loop may use it, not even the one that made
+/// it or sent it, nor gets it by later deliveries, until `el` itself posts it again or it is
+/// closed. After that, [`lemma_unsent_port_stays_private`] applies.
+pub proof fn lemma_delivered_port_moved<L, P>(
+    ports: Map<P, PortView<L>>, steps: Seq<PortStep<L, P>>, el: L, other: L, port: P)
+    requires
+        ports.contains_key(port), ports[port].posted, other != el,
+        forall|i: int| 0 <= i < steps.len() ==> #[trigger] steps[i] != PortStep::Post(el, port)
+            && steps[i] != PortStep::<L, P>::Remove(port),
+    ensures ({
+        let after = port_run(port_deliver(ports, el, port, false), steps);
+        &&& port_used(after, el, port) && !port_used(after, other, port)
+        &&& after[port].users == Set::empty().insert(el) && !after[port].posted
+    }),
+    decreases steps.len(),
+{
+    if steps.len() > 0 {
+        let before = steps.drop_last();
+        assert forall|i: int| 0 <= i < before.len() implies #[trigger] before[i] != PortStep::Post(el, port)
+            && before[i] != PortStep::<L, P>::Remove(port) by { assert(before[i] == steps[i]); }
+        lemma_delivered_port_moved(ports, before, el, other, port);
+        assert(steps.last() == steps[steps.len() - 1]);
+    }
+}
+
+/// Naming a port that was closed changes nothing.
+pub proof fn lemma_closed_port_is_inert<L, P>(ports: Map<P, PortView<L>>, el: L, port: P, shared: bool)
+    requires !ports.contains_key(port),
+    ensures
+        port_step(ports, PortStep::Post(el, port)) == ports,
+        port_step(ports, PortStep::Deliver(el, port, shared)) == ports,
+        port_step(ports, PortStep::<L, P>::Remove(port)) == ports,
+{
+    assert(ports.remove(port) =~= ports);
+}
+
 
 } // verus!
 
@@ -1891,7 +2071,12 @@ mod tests {
     #[test]
     fn unsplit_loop_admits_everything() {
         let mut binding = LoopBinding::new(false, false);
-        for (top, site) in [("a.com", "a.com"), ("b.com", "a.com"), ("", ""), ("b.com", "")] {
+        for (top, site) in [
+            ("a.com", "a.com"),
+            ("b.com", "a.com"),
+            ("", ""),
+            ("b.com", ""),
+        ] {
             assert!(bind(&mut binding, grant(top, site)));
         }
         assert!(bind(&mut binding, (true, None, None)));
@@ -1939,22 +2124,44 @@ mod tests {
     fn authored_document_never_gets_another_site() {
         use LoadContent::*;
         let content = |url, has_result, has_srcdoc, has_crash, target| {
-            let request = LoadRequest { url, has_result, has_srcdoc, has_crash };
+            let request = LoadRequest {
+                url,
+                has_result,
+                has_srcdoc,
+                has_crash,
+            };
             load_content(&request, target, false)
         };
         let (own, child) = (LoadTarget::Itself, LoadTarget::Child);
-        assert!(matches!(content(LoadUrlKind::Other, false, false, false, own), Some(Requested)));
-        assert!(matches!(content(LoadUrlKind::Other, true, false, false, own), Some(Replaced)));
-        assert!(matches!(content(LoadUrlKind::Blank, false, false, false, child), Some(Creator)));
-        assert!(matches!(content(LoadUrlKind::Srcdoc, false, true, false, child), Some(Parent)));
-        assert!(matches!(content(LoadUrlKind::File, false, false, false, child), Some(Blocked)));
+        assert!(matches!(
+            content(LoadUrlKind::Other, false, false, false, own),
+            Some(Requested)
+        ));
+        assert!(matches!(
+            content(LoadUrlKind::Other, true, false, false, own),
+            Some(Replaced)
+        ));
+        assert!(matches!(
+            content(LoadUrlKind::Blank, false, false, false, child),
+            Some(Creator)
+        ));
+        assert!(matches!(
+            content(LoadUrlKind::Srcdoc, false, true, false, child),
+            Some(Parent)
+        ));
+        assert!(matches!(
+            content(LoadUrlKind::File, false, false, false, child),
+            Some(Blocked)
+        ));
         assert!(content(LoadUrlKind::Srcdoc, false, true, false, own).is_none());
         assert!(content(LoadUrlKind::Other, false, true, false, own).is_none());
         assert!(content(LoadUrlKind::Other, false, false, true, own).is_none());
         assert!(content(LoadUrlKind::JavaScript, false, false, false, own).is_none());
 
         // The result of a `javascript:` URL, with the URL of the document that ran it.
-        let authored = |author, url| DocumentSite::new(false, DocumentContent::Authored(site(author)), site(url));
+        let authored = |author, url| {
+            DocumentSite::new(false, DocumentContent::Authored(site(author)), site(url))
+        };
         assert_eq!(authored("a.com", "a.com").granted(), Some(&"a.com"));
         assert!(!authored("a.com", "a.com").is_opaque_for_its_url());
         for author in ["", "b.com"] {
@@ -1962,13 +2169,19 @@ mod tests {
             assert!(authored(author, "a.com").is_opaque_for_its_url());
         }
         // There was no request that could be redirected.
-        let redirect = NavigationMove::Redirect { from: site("b.com"), to: site("a.com") };
+        let redirect = NavigationMove::Redirect {
+            from: site("b.com"),
+            to: site("a.com"),
+        };
         assert!(authored("b.com", "b.com").after_move(redirect).is_none());
     }
 
     #[test]
     fn redirect_moves_to_the_next_site() {
-        let redirect = |from, to| NavigationMove::Redirect { from: site(from), to: site(to) };
+        let redirect = |from, to| NavigationMove::Redirect {
+            from: site(from),
+            to: site(to),
+        };
         let first = DocumentSite::new(false, DocumentContent::Requested, site("a.com"));
         assert!(first.after_move(redirect("b.com", "c.com")).is_none());
         assert!(first.after_move(redirect("a.com", "")).is_none());
@@ -1995,7 +2208,7 @@ mod tests {
     }
 
     type Senders = ScriptSenders<u8, u32, u16, char>;
-    type TestClaim = Claim<u8, u32, u16, &'static str, u8>;
+    type TestClaim = Claim<u8, u32, u16, &'static str, u8, &'static str>;
 
     const LOOP: u8 = 1;
     const OTHER: u8 = 2;
@@ -2012,15 +2225,34 @@ mod tests {
         senders
     }
 
-    fn admits(senders: &Senders, sender: u8, source: u32, class: MessageClass, claim: TestClaim) -> bool {
-        let facts = SourceFacts { granted: Some("a.com"), url: Some("b.com"), group: Some(7) };
-        senders.admits(sender, source, class, &facts, &vec![Claim::Fact(true), claim])
+    fn admits(
+        senders: &Senders,
+        sender: u8,
+        source: u32,
+        class: MessageClass,
+        claim: TestClaim,
+    ) -> bool {
+        let facts = SourceFacts {
+            granted: Some("a.com"),
+            origin: Some("https://www.a.com"),
+            top: Some("c.com"),
+            url: Some("b.com"),
+            group: Some(7),
+        };
+        senders.admits(
+            sender,
+            source,
+            class,
+            &facts,
+            &vec![Claim::Fact(true), claim],
+        )
     }
 
     #[test]
     fn only_the_home_speaks_for_a_pipeline() {
         let senders = senders();
-        let allowed = |sender, source, class| admits(&senders, sender, source, class, Claim::Fact(true));
+        let allowed =
+            |sender, source, class| admits(&senders, sender, source, class, Claim::Fact(true));
         assert!(allowed(LOOP, 10, MessageClass::Documents));
         for class in [MessageClass::Documents, MessageClass::AnySender] {
             assert!(!allowed(LOOP, 20, class));
@@ -2036,7 +2268,10 @@ mod tests {
         assert!(allowed(WORKERS, 20, MessageClass::AnySender));
         assert!(!allowed(WORKERS, 20, MessageClass::Documents));
         assert!(!allowed(WORKERS, 10, MessageClass::AnySender));
-        assert_eq!(senders.source(WORKERS, 20, MessageClass::AnySender), Some('b'));
+        assert_eq!(
+            senders.source(WORKERS, 20, MessageClass::AnySender),
+            Some('b')
+        );
     }
 
     #[test]
@@ -2053,6 +2288,16 @@ mod tests {
         assert!(!allowed(Claim::Reach(Some(8))));
         assert!(allowed(Claim::Origin(Some("a.com"))) && allowed(Claim::Origin(None)));
         assert!(!allowed(Claim::Origin(Some("b.com"))));
+        assert!(allowed(Claim::ExactOrigin("https://www.a.com")));
+        assert!(!allowed(Claim::ExactOrigin("https://a.com")));
+        assert!(allowed(Claim::TopSite(Some("c.com"))) && allowed(Claim::TopSite(None)));
+        assert!(!allowed(Claim::TopSite(Some("a.com"))));
+        assert!(allowed(Claim::NewPipeline(30, 100)));
+        // Somebody's, or in another namespace.
+        assert!(!allowed(Claim::NewPipeline(10, 100)) && !allowed(Claim::NewPipeline(20, 100)));
+        assert!(!allowed(Claim::NewPipeline(30, 200)));
+        assert!(allowed(Claim::Object(Some(LOOP), 200)) && allowed(Claim::Object(None, 100)));
+        assert!(!allowed(Claim::Object(Some(OTHER), 100)) && !allowed(Claim::Object(None, 200)));
         assert!(allowed(Claim::Url(Some("a.com"))) && allowed(Claim::Url(Some("b.com"))));
         assert!(!allowed(Claim::Url(Some("c.com"))));
         assert!(!allowed(Claim::Fact(false)));
@@ -2070,9 +2315,27 @@ mod tests {
 
         senders.forget(OTHER);
         assert!(senders.home(20).is_none());
-        assert!(!admits(&senders, OTHER, 20, MessageClass::Documents, Claim::Fact(true)));
-        assert!(!admits(&senders, OTHER, 20, MessageClass::Sourceless, Claim::Fact(true)));
-        assert!(admits(&senders, LOOP, 10, MessageClass::Documents, Claim::New(100)));
+        assert!(!admits(
+            &senders,
+            OTHER,
+            20,
+            MessageClass::Documents,
+            Claim::Fact(true)
+        ));
+        assert!(!admits(
+            &senders,
+            OTHER,
+            20,
+            MessageClass::Sourceless,
+            Claim::Fact(true)
+        ));
+        assert!(admits(
+            &senders,
+            LOOP,
+            10,
+            MessageClass::Documents,
+            Claim::New(100)
+        ));
     }
 
     #[test]
@@ -2080,23 +2343,69 @@ mod tests {
         let mut ports = PortHolders::<u8, u32>::new();
         ports.create(LOOP, 1);
         ports.create(LOOP, 2);
-        assert!(ports.may_use(LOOP, 1) && !ports.may_use(OTHER, 1));
+        assert!(ports.may_use(LOOP, 1, true) && !ports.may_use(OTHER, 1, true));
 
         // Nobody else can make or send the port, and nothing is delivered that was not sent.
         ports.create(OTHER, 1);
         ports.post(OTHER, 1);
-        ports.deliver(OTHER, 1);
-        assert!(!ports.may_use(OTHER, 1));
-        assert!(!ports.may_send_to(OTHER, 1, Some(2)));
+        ports.deliver(OTHER, 1, false);
+        assert!(!ports.may_use(OTHER, 1, true));
+        assert_eq!(
+            ports.may_send_to(OTHER, 1, Some(2), true),
+            PortSender::Nobody
+        );
 
         ports.post(LOOP, 2);
-        ports.deliver(OTHER, 2);
-        assert!(ports.may_use(OTHER, 2) && !ports.may_use(OTHER, 1));
+        ports.deliver(OTHER, 2, false);
+        assert!(ports.may_use(OTHER, 2, true) && !ports.may_use(OTHER, 1, true));
         // It has the other end now.
-        assert!(ports.may_send_to(OTHER, 1, Some(2)) && !ports.may_send_to(WORKERS, 1, Some(2)));
+        assert_eq!(
+            ports.may_send_to(OTHER, 1, Some(2), true),
+            PortSender::Itself
+        );
+        assert_eq!(
+            ports.may_send_to(WORKERS, 1, Some(2), true),
+            PortSender::Nobody
+        );
+        // The first loop only forwards what was on its way.
+        assert!(!ports.may_use(LOOP, 2, true) && ports.holds(LOOP, 2));
+        assert_eq!(ports.may_send_to(LOOP, 2, None, true), PortSender::Forwards);
+
+        // One message, one delivery.
+        ports.deliver(WORKERS, 2, false);
+        assert!(!ports.may_use(WORKERS, 2, true) && ports.may_use(OTHER, 2, true));
+        ports.post(LOOP, 2);
+        ports.deliver(WORKERS, 2, false);
+        assert!(!ports.may_use(WORKERS, 2, true));
 
         ports.remove(2);
-        assert!(!ports.may_send_to(OTHER, 1, Some(2)));
-        assert!(ports.may_use(WORKERS, 2));
+        assert_eq!(
+            ports.may_send_to(OTHER, 1, Some(2), true),
+            PortSender::Nobody
+        );
+        assert!(ports.may_use(WORKERS, 2, false) && !ports.may_use(WORKERS, 2, true));
+    }
+
+    #[test]
+    fn port_from_a_service_worker_has_several_users() {
+        let mut ports = PortHolders::<u8, u32>::new();
+        ports.create(WORKERS, 1);
+        for client in [LOOP, OTHER] {
+            ports.post(WORKERS, 1);
+            ports.deliver(client, 1, true);
+        }
+        assert!(ports.may_use(LOOP, 1, true) && ports.may_use(OTHER, 1, true));
+        ports.post(LOOP, 1);
+        ports.deliver(LOOP, 1, false);
+        assert!(!ports.may_use(OTHER, 1, true) && !ports.may_use(WORKERS, 1, true));
+    }
+
+    #[test]
+    fn target_origin() {
+        assert!(may_post_to(&None, &Some("a.com")) && may_post_to(&None::<&str>, &None));
+        assert!(may_post_to(&Some("a.com"), &Some("a.com")));
+        assert!(
+            !may_post_to(&Some("a.com"), &Some("b.com")) && !may_post_to(&Some("a.com"), &None)
+        );
     }
 }
