@@ -121,7 +121,7 @@ impl History {
                     .as_global_scope()
                     .resource_threads()
                     .send(CoreResourceMsg::GetHistoryState(state_id, tx));
-                rx.recv().unwrap()
+                rx.recv().ok().flatten()
             },
             None => None,
         };

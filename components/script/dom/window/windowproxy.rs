@@ -272,10 +272,11 @@ impl WindowProxy {
         }
     }
 
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, clippy::too_many_arguments)]
     pub(crate) fn new_dissimilar_origin(
         cx: &mut JSContext,
         global_to_clone_from: &GlobalScope,
+        sender_pipeline_id: PipelineId,
         browsing_context_id: BrowsingContextId,
         webview_id: WebViewId,
         parent: Option<&WindowProxy>,
@@ -295,7 +296,12 @@ impl WindowProxy {
             ));
 
             // Create a new dissimilar-origin window.
-            let window = DissimilarOriginWindow::new(cx, global_to_clone_from, &window_proxy);
+            let window = DissimilarOriginWindow::new(
+                cx,
+                global_to_clone_from,
+                sender_pipeline_id,
+                &window_proxy,
+            );
             let window_jsobject = window.reflector().get_jsobject();
             assert!(!window_jsobject.get().is_null());
             assert_ne!(
@@ -437,8 +443,9 @@ impl WindowProxy {
                 dest: response.new_webview_id,
             };
 
-            GenericSend::send(document.global().storage_threads(), msg).unwrap();
-            receiver.recv().unwrap();
+            // If this is refused, the new traversable starts with empty session storage.
+            let _ = GenericSend::send(document.global().storage_threads(), msg);
+            let _ = receiver.recv();
         }
 
         // Step 11. Append traversable to the user agent's top-level traversable set.
@@ -503,6 +510,7 @@ impl WindowProxy {
                         WindowProxy::new_dissimilar_origin(
                             cx,
                             &global_to_clone_from,
+                            global_to_clone_from.constellation_pipeline_id(),
                             opener_id,
                             opener_top_id,
                             None,
@@ -1146,7 +1154,12 @@ impl WindowProxy {
             );
         }
         let globalscope = self.global();
-        let window = DissimilarOriginWindow::new(cx, &globalscope, self);
+        let window = DissimilarOriginWindow::new(
+            cx,
+            &globalscope,
+            globalscope.constellation_pipeline_id(),
+            self,
+        );
         self.set_window(cx, window.upcast());
         self.currently_active.set(None);
     }

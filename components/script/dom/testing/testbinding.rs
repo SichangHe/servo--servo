@@ -58,6 +58,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::Node;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+use crate::dom::testing::forged_messages;
 use crate::dom::url::URL;
 use crate::event_loop::timers::OneshotTimerCallback;
 
@@ -165,6 +166,31 @@ impl TestBindingMethods<crate::DomTypeHolder> for TestBinding {
         Finite::wrap(0.)
     }
     fn SetDoubleAttribute(&self, _: Finite<f64>) {}
+    fn PipelineId(&self) -> DOMString {
+        DOMString::from(format!("{:?}", self.global().pipeline_id()))
+    }
+    fn ForgeConstellationMessages(
+        &self,
+        cx: &mut JSContext,
+        kind: DOMString,
+        victim: DOMString,
+        url: DOMString,
+        as_victim: bool,
+    ) {
+        let source = if as_victim {
+            forged_messages::Source::Victim
+        } else {
+            forged_messages::Source::Own
+        };
+        forged_messages::send(
+            cx,
+            self.global().as_window(),
+            &kind.str(),
+            &victim.str(),
+            &url.str(),
+            source,
+        );
+    }
     fn StringAttribute(&self) -> DOMString {
         DOMString::new()
     }

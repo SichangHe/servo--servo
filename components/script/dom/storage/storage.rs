@@ -6,7 +6,8 @@ use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
 use profile_traits::generic_channel;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::generic_channel::{GenericSend, SendResult};
+use serde::{Deserialize, Serialize};
+use servo_base::generic_channel::{GenericSend, GenericSender};
 use servo_base::id::WebViewId;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -58,82 +59,74 @@ impl Storage {
         self.global().origin().immutable().clone()
     }
 
-    fn send_storage_msg(&self, msg: WebStorageThreadMsg) -> SendResult {
-        GenericSend::send(self.global().storage_threads(), msg)
+    /// Ask the storage thread. `None` if it refuses because this event loop may not access the
+    /// storage, or if it is gone.
+    fn request<T: for<'de> Deserialize<'de> + Serialize>(
+        &self,
+        message: impl FnOnce(
+            GenericSender<T>,
+            WebStorageType,
+            WebViewId,
+            ImmutableOrigin,
+        ) -> WebStorageThreadMsg,
+    ) -> Option<T> {
+        let (sender, receiver) =
+            generic_channel::channel(self.global().time_profiler_chan().clone())?;
+        let message = message(
+            sender,
+            self.storage_type,
+            self.webview_id(),
+            self.get_immutable_origin(),
+        );
+        GenericSend::send(self.global().storage_threads(), message).ok()?;
+        receiver.recv().ok()
     }
 }
 
 impl StorageMethods<crate::DomTypeHolder> for Storage {
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-length>
     fn Length(&self) -> u32 {
-        let (sender, receiver) =
-            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-
-        self.send_storage_msg(WebStorageThreadMsg::Length(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-        ))
-        .unwrap();
-        receiver.recv().unwrap() as u32
+        self.request(WebStorageThreadMsg::Length).unwrap_or(0) as u32
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-key>
     fn Key(&self, index: u32) -> Option<DOMString> {
-        let (sender, receiver) =
-            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-
-        self.send_storage_msg(WebStorageThreadMsg::Key(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-            index,
-        ))
-        .unwrap();
-        receiver.recv().unwrap().map(DOMString::from)
+        self.request(|sender, storage_type, webview_id, origin| {
+            WebStorageThreadMsg::Key(sender, storage_type, webview_id, origin, index)
+        })?
+        .map(DOMString::from)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-getitem>
     fn GetItem(&self, name: DOMString) -> Option<DOMString> {
-        let (sender, receiver) =
-            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let name = String::from(name);
-
-        let msg = WebStorageThreadMsg::GetItem(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-            name,
-        );
-        self.send_storage_msg(msg).unwrap();
-        receiver.recv().unwrap().map(DOMString::from)
+        self.request(|sender, storage_type, webview_id, origin| {
+            WebStorageThreadMsg::GetItem(sender, storage_type, webview_id, origin, name)
+        })?
+        .map(DOMString::from)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-setitem>
     fn SetItem(&self, name: DOMString, value: DOMString) -> ErrorResult {
-        let (sender, receiver) =
-            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let name = String::from(name);
         let value = String::from(value);
-
-        let msg = WebStorageThreadMsg::SetItem(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-            name.clone(),
-            value.clone(),
-        );
-        self.send_storage_msg(msg).unwrap();
-        match receiver.recv().unwrap() {
-            Err(_) => Err(Error::QuotaExceeded {
+        let result = self.request(|sender, storage_type, webview_id, origin| {
+            WebStorageThreadMsg::SetItem(
+                sender,
+                storage_type,
+                webview_id,
+                origin,
+                name.clone(),
+                value.clone(),
+            )
+        });
+        match result {
+            None => Err(Error::Security(Some("Storage is not accessible".into()))),
+            Some(Err(_)) => Err(Error::QuotaExceeded {
                 quota: None,
                 requested: None,
             }),
-            Ok((changed, old_value)) => {
+            Some(Ok((changed, old_value))) => {
                 if changed {
                     self.broadcast_change_notification(Some(name), old_value, Some(value));
                 }
@@ -144,55 +137,26 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-removeitem>
     fn RemoveItem(&self, name: DOMString) {
-        let (sender, receiver) =
-            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let name = String::from(name);
-
-        let msg = WebStorageThreadMsg::RemoveItem(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-            name.clone(),
-        );
-        self.send_storage_msg(msg).unwrap();
-        if let Some(old_value) = receiver.recv().unwrap() {
+        let old_value = self.request(|sender, storage_type, webview_id, origin| {
+            WebStorageThreadMsg::RemoveItem(sender, storage_type, webview_id, origin, name.clone())
+        });
+        if let Some(Some(old_value)) = old_value {
             self.broadcast_change_notification(Some(name), Some(old_value), None);
         }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-clear>
     fn Clear(&self) {
-        let (sender, receiver) =
-            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-
-        self.send_storage_msg(WebStorageThreadMsg::Clear(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-        ))
-        .unwrap();
-        if receiver.recv().unwrap() {
+        if self.request(WebStorageThreadMsg::Clear) == Some(true) {
             self.broadcast_change_notification(None, None, None);
         }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-storage-interface:supported-property-names>
     fn SupportedPropertyNames(&self, _: &NoGC) -> Vec<DOMString> {
-        let time_profiler = self.global().time_profiler_chan().clone();
-        let (sender, receiver) = generic_channel::channel(time_profiler).unwrap();
-
-        self.send_storage_msg(WebStorageThreadMsg::Keys(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-        ))
-        .unwrap();
-        receiver
-            .recv()
-            .unwrap()
+        self.request(WebStorageThreadMsg::Keys)
+            .unwrap_or_default()
             .into_iter()
             .map(DOMString::from)
             .collect()

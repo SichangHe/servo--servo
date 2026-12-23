@@ -2214,8 +2214,21 @@ impl GlobalScope {
         ScriptToConstellationChan {
             sender: self.script_to_constellation_sender.clone(),
             webview_id: self.webview_id().unwrap_or(TEST_WEBVIEW_ID),
-            pipeline_id: self.pipeline_id(),
+            pipeline_id: self.constellation_pipeline_id(),
         }
+    }
+
+    /// The pipeline that messages to the constellation come from. For a window of another event
+    /// loop, whose real pipeline this one may not speak for, that is the document that uses it.
+    pub(crate) fn constellation_pipeline_id(&self) -> PipelineId {
+        let Some(window) = self.downcast::<DissimilarOriginWindow>() else {
+            return self.pipeline_id();
+        };
+        GlobalScope::incumbent()
+            .filter(|incumbent| !incumbent.is::<DissimilarOriginWindow>())
+            .map_or(window.creator_pipeline_id(), |incumbent| {
+                incumbent.pipeline_id()
+            })
     }
 
     pub(crate) fn script_to_constellation_sender(&self) -> ScriptToConstellationSender {

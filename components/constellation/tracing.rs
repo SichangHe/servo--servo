@@ -131,6 +131,7 @@ mod from_script {
                 Self::MessagePortTransferResult(..) => target!("MessagePortTransferResult"),
                 Self::NewMessagePort(..) => target!("NewMessagePort"),
                 Self::NewMessagePortRouter(..) => target!("NewMessagePortRouter"),
+                Self::RequestPipelineNamespace(..) => target!("RequestPipelineNamespace"),
                 Self::RemoveMessagePortRouter(..) => target!("RemoveMessagePortRouter"),
                 Self::RerouteMessagePort(..) => target!("RerouteMessagePort"),
                 Self::MessagePortShipped(..) => target!("MessagePortShipped"),

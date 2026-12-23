@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 pub(crate) mod accessibilityupdateresult;
+mod forged_messages;
 pub(crate) mod layoutresult;
 pub(crate) mod servotestutils;
 pub(crate) mod testbinding;

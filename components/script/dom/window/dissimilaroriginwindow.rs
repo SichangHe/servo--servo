@@ -51,6 +51,10 @@ pub(crate) struct DissimilarOriginWindow {
     #[no_trace]
     pipeline_id: PipelineId,
 
+    /// The local document that first needed this window.
+    #[no_trace]
+    creator_pipeline_id: PipelineId,
+
     #[no_trace]
     origin: MutableOrigin,
 }
@@ -59,6 +63,7 @@ impl DissimilarOriginWindow {
     pub(crate) fn new(
         cx: &mut js::context::JSContext,
         global_to_clone_from: &GlobalScope,
+        creator_pipeline_id: PipelineId,
         window_proxy: &WindowProxy,
     ) -> DomRoot<Self> {
         // TODO: We do not know the origin of this new window at this point in the execution
@@ -89,6 +94,7 @@ impl DissimilarOriginWindow {
             window_proxy: Dom::from_ref(window_proxy),
             location: Default::default(),
             pipeline_id: PipelineId::new(),
+            creator_pipeline_id,
             origin: opaque_origin.clone(),
         });
         DissimilarOriginWindowBinding::Wrap::<crate::DomTypeHolder>(cx, &opaque_origin, win)
@@ -104,6 +110,10 @@ impl DissimilarOriginWindow {
 
     pub(crate) fn pipeline_id(&self) -> PipelineId {
         self.pipeline_id
+    }
+
+    pub(crate) fn creator_pipeline_id(&self) -> PipelineId {
+        self.creator_pipeline_id
     }
 }
 

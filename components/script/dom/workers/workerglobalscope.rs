@@ -44,11 +44,13 @@ use script_bindings::reflector::DomObject;
 use script_bindings::root::rooted_heap_handle;
 use script_bindings::trace::CustomTraceable;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::{GenericSend, GenericSender, RoutedReceiver};
-use servo_base::id::{PipelineId, PipelineNamespace, WorkerId};
+use servo_base::generic_channel::{self, GenericSend, GenericSender, RoutedReceiver};
+use servo_base::id::{
+    PipelineId, PipelineNamespace, PipelineNamespaceId, TEST_WEBVIEW_ID, WorkerId,
+};
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLChan;
-use servo_constellation_traits::WorkerGlobalScopeInit;
+use servo_constellation_traits::{ScriptToConstellationMessage, WorkerGlobalScopeInit};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::Atom;
 use timers::TimerScheduler;
@@ -418,6 +420,17 @@ pub(crate) struct WorkerGlobalScope {
 }
 
 impl WorkerGlobalScope {
+    fn request_pipeline_namespace(init: &WorkerGlobalScopeInit) -> PipelineNamespaceId {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = init.script_to_constellation_chan.send((
+            TEST_WEBVIEW_ID,
+            init.pipeline_id,
+            ScriptToConstellationMessage::RequestPipelineNamespace(sender),
+        ));
+        // The constellation is gone when Servo shuts down. Nothing sees this worker's ids then.
+        receiver.recv().unwrap_or(PipelineNamespaceId(u32::MAX))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
         init: WorkerGlobalScopeInit,
@@ -432,8 +445,9 @@ impl WorkerGlobalScope {
         font_context: Arc<FontContext>,
         event_loop_sender: Option<ScriptEventLoopSender>,
     ) -> Self {
-        // Install a pipeline-namespace in the current thread.
-        PipelineNamespace::auto_install();
+        // Install a pipeline-namespace in the current thread. It is requested on this worker's
+        // own channel, so that the constellation knows who may use ids of this namespace.
+        PipelineNamespace::install(Self::request_pipeline_namespace(&init));
 
         #[cfg(feature = "devtools")]
         let devtools_receiver = init.from_devtools_sender.as_ref().and(devtools_receiver);

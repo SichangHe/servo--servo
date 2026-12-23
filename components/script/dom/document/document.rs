@@ -7013,7 +7013,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             .as_global_scope()
             .resource_threads()
             .send(GetCookieStringForUrl(url, tx, NonHTTP));
-        let cookies = rx.recv().unwrap();
+        // No answer: this event loop may not access the cookies of that URL.
+        let cookies = rx.recv().ok().flatten();
         Ok(cookies.map_or(DOMString::new(), DOMString::from))
     }
 

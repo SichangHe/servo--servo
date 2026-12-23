@@ -22,10 +22,10 @@ use script_traits::{Painter, ScriptThreadMessage};
 use servo_base::generic_channel::{
     GenericCallback, GenericReceiver, GenericSender, RoutedReceiver,
 };
-use servo_base::id::{PipelineId, WebViewId};
+use servo_base::id::PipelineId;
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
-use servo_constellation_traits::ScriptToConstellationMessage;
+use servo_constellation_traits::ScriptToConstellationSender;
 use servo_url::ServoUrl;
 use stylo_atoms::Atom;
 use timers::TimerScheduler;
@@ -426,8 +426,7 @@ pub(crate) struct ScriptThreadSenders {
     /// A [`Sender`] that sends messages to the `Constellation` associated with
     /// particular pipelines.
     #[no_trace]
-    pub(crate) pipeline_to_constellation_sender:
-        GenericSender<(WebViewId, PipelineId, ScriptToConstellationMessage)>,
+    pub(crate) pipeline_to_constellation_sender: ScriptToConstellationSender,
 
     /// A channel to send messages to the Embedder.
     #[no_trace]

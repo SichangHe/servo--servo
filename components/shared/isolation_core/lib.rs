@@ -3,8 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! Verified isolation core: the single source of truth for which partition a message from a
-//! script event loop may reach, for web storage and for network state, and which documents the
-//! constellation may place in one event loop, and which URLs their event loop may claim.
+//! script event loop may reach, for web storage and for network state, which documents the
+//! constellation may place in one event loop, which URLs their event loop may claim, and which
+//! messages the constellation accepts from it.
 //!
 //! This file is plain Rust for `cargo` (the `verus!` macro erases specs and proofs when
 //! `verus_keep_ghost` is unset) and is checked as is by Verus:
@@ -12,7 +13,8 @@
 //!
 //! The callers in `storage` and `net` reduce a message to a [`StorageRequest`] or
 //! [`NetRequest`] (a total match on the message enum) and act only on what these functions
-//! return. Assumptions (not checked here): the `Eq`/`Hash` impls of the id and site types are
+//! return. The constellation reduces a message from script to a list of [`Claim`]s.
+//! Assumptions (not checked here): the `Eq`/`Hash` impls of the id and site types are
 //! lawful (`obeys_key_model`, `obeys_concrete_eq`), and the caller passes the registered domain
 //! of the message's own origin as the claimed site.
 
@@ -794,6 +796,709 @@ pub proof fn lemma_handed_over_response_is_opaque<S>(before: DocumentSite<S>, fr
 {
 }
 
+// ---------------------------------------------------------------------------------------------
+// Messages from script to the constellation: who sent it, and what it may name
+
+/// What the constellation knows about one sender: a script event loop, or the shared or service
+/// workers of one origin. All their messages arrive on one channel, stamped with its id.
+pub struct SenderEntry<P, N, C> {
+    /// Workers have no pipelines of their own, only documents that connected to them.
+    worker: bool,
+    /// Pipelines whose home is this event loop, also after they were closed.
+    pipelines: Vec<P>,
+    /// Id namespaces that threads of this sender make ids in.
+    namespaces: Vec<N>,
+    /// For workers: pipelines of the documents that connected, in whose name they speak.
+    clients: HashMap<P, C>,
+}
+
+/// The event loop that a pipeline lives in, and where (`C`) the pipeline is. Neither changes.
+#[derive(Clone, Copy)]
+pub struct PipelineHome<L, C> {
+    pub event_loop: L,
+    pub context: C,
+}
+
+/// Which senders may send a message, and whether it has a source pipeline.
+#[derive(Clone, Copy)]
+pub enum MessageClass {
+    /// The message does not act for any pipeline, and its claimed source is ignored.
+    Sourceless,
+    /// Any sender: an event loop for one of its pipelines, a worker for a connected document.
+    AnySender,
+    /// Only the event loop of the source pipeline.
+    Documents,
+}
+
+/// What a message says or names besides its source, in terms of what the constellation knows.
+/// The constellation reduces each message to a list of these.
+pub enum Claim<L, P, N, S, G> {
+    /// Speaks for or changes this pipeline.
+    Pipeline(P),
+    /// Speaks for or changes another object, which this sender owns; `None`: there is no such.
+    Owned(Option<L>),
+    /// The sender made up an id in this namespace.
+    New(N),
+    /// Names a browsing context of this browsing context group without owning it (postMessage,
+    /// focus, window proxies); `None`: there is no such.
+    Reach(Option<G>),
+    /// Site of an origin that the sender says it acts for; `None` is opaque.
+    Origin(Option<S>),
+    /// Site of a URL that the sender says its document has (referrers).
+    Url(Option<S>),
+    /// Any other comparison that the constellation made itself.
+    Fact(bool),
+}
+
+/// What the constellation knows about the source pipeline.
+pub struct SourceFacts<S, G> {
+    /// The site its channels were granted; `None` is opaque.
+    pub granted: Option<S>,
+    /// Site of the URL it was made for.
+    pub url: Option<S>,
+    /// Its browsing context group.
+    pub group: Option<G>,
+}
+
+/// All senders, their pipelines and id namespaces.
+pub struct ScriptSenders<L, P, N, C> {
+    senders: HashMap<L, SenderEntry<P, N, C>>,
+    homes: HashMap<P, PipelineHome<L, C>>,
+    namespaces: HashMap<N, L>,
+}
+
+/// Assumption on the id types used by Servo (derived `Eq`/`Hash`).
+pub open spec fn lawful_ids<L: PartialEq, P: PartialEq, N: PartialEq>() -> bool {
+    &&& obeys_key_model::<L>() && obeys_concrete_eq::<L>()
+    &&& obeys_key_model::<P>() && obeys_concrete_eq::<P>()
+    &&& obeys_key_model::<N>() && obeys_concrete_eq::<N>()
+}
+
+/// The same for the ids of event loops and ports.
+pub open spec fn lawful_port_ids<L: PartialEq, P: PartialEq>() -> bool {
+    &&& obeys_key_model::<L>() && obeys_concrete_eq::<L>()
+    &&& obeys_key_model::<P>() && obeys_concrete_eq::<P>()
+}
+
+/// Abstract state of [`ScriptSenders`].
+#[cfg(verus_keep_ghost)]
+pub ghost struct SendersView<L, P, N, C> {
+    pub workers: Map<L, Map<P, C>>,
+    pub loops: Set<L>,
+    pub homes: Map<P, PipelineHome<L, C>>,
+    pub namespaces: Map<N, L>,
+}
+
+#[cfg(verus_keep_ghost)]
+impl<L, P, N, C> SendersView<L, P, N, C> {
+    /// Whether `el` may speak for `pipeline` in a message of this class.
+    pub open spec fn source_ok(self, el: L, pipeline: P, class: MessageClass) -> bool {
+        let home = self.loops.contains(el) && self.homes.contains_key(pipeline)
+            && self.homes[pipeline].event_loop == el;
+        let client = self.workers.contains_key(el) && self.workers[el].contains_key(pipeline);
+        match class {
+            MessageClass::Sourceless => self.loops.contains(el) || self.workers.contains_key(el),
+            MessageClass::AnySender => home || client,
+            MessageClass::Documents => home,
+        }
+    }
+
+    pub open spec fn claim_ok<S, G>(self, el: L, source: SourceFacts<S, G>, claim: Claim<L, P, N, S, G>) -> bool {
+        match claim {
+            Claim::Pipeline(p) => self.homes.contains_key(p) && self.homes[p].event_loop == el,
+            Claim::Owned(owner) => owner is None || owner == Some(el),
+            Claim::New(n) => self.namespaces.contains_key(n) && self.namespaces[n] == el,
+            Claim::Reach(group) => group is None || group == source.group,
+            Claim::Origin(site) => site is None || site == source.granted,
+            Claim::Url(site) => site is None || site == source.granted || site == source.url,
+            Claim::Fact(holds) => holds,
+        }
+    }
+
+    pub open spec fn admits<S, G>(self, el: L, pipeline: P, class: MessageClass, source: SourceFacts<S, G>,
+        claims: Seq<Claim<L, P, N, S, G>>) -> bool {
+        &&& self.source_ok(el, pipeline, class)
+        &&& forall|i: int| 0 <= i < claims.len() ==> self.claim_ok(el, source, #[trigger] claims[i])
+    }
+}
+
+impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, C: Copy> ScriptSenders<L, P, N, C> {
+    pub closed spec fn view(&self) -> SendersView<L, P, N, C> {
+        SendersView {
+            workers: Map::new(
+                self.senders@.dom().filter(|el: L| self.senders@[el].worker),
+                |el: L| self.senders@[el].clients@),
+            loops: self.senders@.dom().filter(|el: L| !self.senders@[el].worker),
+            homes: self.homes@,
+            namespaces: self.namespaces@,
+        }
+    }
+
+    pub closed spec fn wf(&self) -> bool {
+        &&& hash_map_inv(&self.senders) && hash_map_inv(&self.homes) && hash_map_inv(&self.namespaces)
+        &&& forall|el: L| #[trigger] self.senders@.contains_key(el) ==> hash_map_inv(&self.senders@[el].clients)
+        // The lists that `forget` goes through name only what belongs to that sender.
+        &&& forall|el: L, i: int| #![trigger self.senders@[el].pipelines@[i]]
+            self.senders@.contains_key(el) && 0 <= i < self.senders@[el].pipelines@.len() ==>
+                self.homes@.contains_key(self.senders@[el].pipelines@[i])
+                && self.homes@[self.senders@[el].pipelines@[i]].event_loop == el
+        &&& forall|el: L, i: int| #![trigger self.senders@[el].namespaces@[i]]
+            self.senders@.contains_key(el) && 0 <= i < self.senders@[el].namespaces@.len() ==>
+                self.namespaces@.contains_key(self.senders@[el].namespaces@[i])
+                && self.namespaces@[self.senders@[el].namespaces@[i]] == el
+    }
+
+    pub fn new() -> (r: Self)
+        ensures
+            r.wf(),
+            r.view().loops == Set::<L>::empty(), r.view().workers == Map::<L, Map<P, C>>::empty(),
+            r.view().homes == Map::<P, PipelineHome<L, C>>::empty(),
+            r.view().namespaces == Map::<N, L>::empty(),
+    {
+        let r = ScriptSenders { senders: HashMap::new(), homes: HashMap::new(), namespaces: HashMap::new() };
+        proof {
+            assert(r.view().loops =~= Set::<L>::empty());
+            assert(r.view().workers =~= Map::<L, Map<P, C>>::empty());
+        }
+        r
+    }
+
+    /// A new sender. False, and nothing changes, if there is one with this id.
+    pub fn add_sender(&mut self, el: L, worker: bool) -> (r: bool)
+        requires lawful_ids::<L, P, N>(), old(self).wf(),
+        ensures
+            final(self).wf(),
+            r == !(old(self).view().loops.contains(el) || old(self).view().workers.contains_key(el)),
+            final(self).view() == (if !r { old(self).view() }
+                else if worker { SendersView { workers: old(self).view().workers.insert(el, Map::empty()), ..old(self).view() } }
+                else { SendersView { loops: old(self).view().loops.insert(el), ..old(self).view() } }),
+    {
+        if self.senders.contains_key(&el) { return false; }
+        self.senders.insert(el, SenderEntry {
+            worker, pipelines: Vec::new(), namespaces: Vec::new(), clients: HashMap::new(),
+        });
+        proof {
+            let now = self.view();
+            let then = old(self).view();
+            if worker {
+                assert(now.workers =~= then.workers.insert(el, Map::empty()));
+                assert(now.loops =~= then.loops);
+            } else {
+                assert(now.workers =~= then.workers);
+                assert(now.loops =~= then.loops.insert(el));
+            }
+        }
+        true
+    }
+
+    /// `el` is the home of `pipeline`. False, and nothing changes, if that pipeline already has
+    /// a home, or if `el` is not an event loop.
+    pub fn add_pipeline(&mut self, el: L, pipeline: P, context: C) -> (r: bool)
+        requires lawful_ids::<L, P, N>(), old(self).wf(),
+        ensures
+            final(self).wf(),
+            r == (old(self).view().loops.contains(el) && !old(self).view().homes.contains_key(pipeline)),
+            final(self).view() == (if !r { old(self).view() } else {
+                SendersView {
+                    homes: old(self).view().homes.insert(pipeline, PipelineHome { event_loop: el, context }),
+                    ..old(self).view()
+                } }),
+    {
+        if self.homes.contains_key(&pipeline) { return false; }
+        let Some(mut entry) = self.senders.remove(&el) else { return false };
+        let worker = entry.worker;
+        if !worker {
+            entry.pipelines.push(pipeline);
+            self.homes.insert(pipeline, PipelineHome { event_loop: el, context });
+        }
+        self.senders.insert(el, entry);
+        proof {
+            let now = self.view();
+            let then = old(self).view();
+            assert(now.workers =~= then.workers);
+            assert(now.loops =~= then.loops);
+        }
+        !worker
+    }
+
+    /// Threads of `el` make ids in this namespace. False, and nothing changes, if some sender
+    /// already does, or if there is no such sender.
+    pub fn add_namespace(&mut self, el: L, namespace: N) -> (r: bool)
+        requires lawful_ids::<L, P, N>(), old(self).wf(),
+        ensures
+            final(self).wf(),
+            r == ((old(self).view().loops.contains(el) || old(self).view().workers.contains_key(el))
+                && !old(self).view().namespaces.contains_key(namespace)),
+            final(self).view() == (if !r { old(self).view() } else {
+                SendersView { namespaces: old(self).view().namespaces.insert(namespace, el), ..old(self).view() } }),
+    {
+        if self.namespaces.contains_key(&namespace) { return false; }
+        let Some(mut entry) = self.senders.remove(&el) else { return false };
+        entry.namespaces.push(namespace);
+        self.namespaces.insert(namespace, el);
+        self.senders.insert(el, entry);
+        proof {
+            let now = self.view();
+            let then = old(self).view();
+            assert(now.workers =~= then.workers);
+            assert(now.loops =~= then.loops);
+        }
+        true
+    }
+
+    /// The document of `pipeline` connected to the workers `el`, which may now speak for it in
+    /// messages of [`MessageClass::AnySender`]. False if these are not workers.
+    pub fn add_client(&mut self, el: L, pipeline: P, context: C) -> (r: bool)
+        requires lawful_ids::<L, P, N>(), old(self).wf(),
+        ensures
+            final(self).wf(),
+            r == old(self).view().workers.contains_key(el),
+            final(self).view() == (if !r { old(self).view() } else {
+                SendersView {
+                    workers: old(self).view().workers.insert(el,
+                        old(self).view().workers[el].insert(pipeline, context)),
+                    ..old(self).view()
+                } }),
+    {
+        let Some(mut entry) = self.senders.remove(&el) else { return false };
+        let worker = entry.worker;
+        if worker { entry.clients.insert(pipeline, context); }
+        self.senders.insert(el, entry);
+        proof {
+            let now = self.view();
+            let then = old(self).view();
+            assert(now.loops =~= then.loops);
+            if worker {
+                assert(now.workers =~= then.workers.insert(el, then.workers[el].insert(pipeline, context)));
+            } else {
+                assert(now.workers =~= then.workers);
+            }
+        }
+        worker
+    }
+
+    /// The channel of `el` is closed and empty: no message of it can follow. What belongs to
+    /// other senders does not change.
+    pub fn forget(&mut self, el: L)
+        requires lawful_ids::<L, P, N>(), old(self).wf(),
+        ensures
+            final(self).wf(),
+            !final(self).view().loops.contains(el), !final(self).view().workers.contains_key(el),
+            forall|p: P| #![trigger final(self).view().homes.contains_key(p)]
+                old(self).view().homes.contains_key(p) && old(self).view().homes[p].event_loop != el ==>
+                    final(self).view().homes.contains_key(p)
+                    && final(self).view().homes[p] == old(self).view().homes[p],
+            forall|p: P| #![trigger final(self).view().homes.contains_key(p)]
+                final(self).view().homes.contains_key(p) ==> old(self).view().homes.contains_key(p)
+                    && final(self).view().homes[p] == old(self).view().homes[p],
+            forall|n: N| #![trigger final(self).view().namespaces.contains_key(n)]
+                old(self).view().namespaces.contains_key(n) && old(self).view().namespaces[n] != el ==>
+                    final(self).view().namespaces.contains_key(n)
+                    && final(self).view().namespaces[n] == old(self).view().namespaces[n],
+            forall|o: L| #![trigger final(self).view().loops.contains(o)]
+                o != el ==> final(self).view().loops.contains(o) == old(self).view().loops.contains(o),
+    {
+        let Some(entry) = self.senders.remove(&el) else { return };
+        let mut i: usize = 0;
+        while i < entry.pipelines.len()
+            invariant
+                lawful_ids::<L, P, N>(),
+                0 <= i <= entry.pipelines@.len(),
+                old(self).wf(), old(self).senders@.contains_key(el), old(self).senders@[el] == entry,
+                self.senders@ == old(self).senders@.remove(el),
+                self.namespaces == old(self).namespaces,
+                hash_map_inv(&self.senders), hash_map_inv(&self.homes),
+                forall|p: P| #![trigger self.homes@.contains_key(p)]
+                    old(self).homes@.contains_key(p) && old(self).homes@[p].event_loop != el ==>
+                        self.homes@.contains_key(p),
+                forall|p: P| #![trigger self.homes@.contains_key(p)]
+                    self.homes@.contains_key(p) ==> old(self).homes@.contains_key(p)
+                        && self.homes@[p] == old(self).homes@[p],
+            decreases entry.pipelines@.len() - i,
+        {
+            assert(old(self).senders@[el].pipelines@[i as int] == entry.pipelines@[i as int]);
+            self.homes.remove(&entry.pipelines[i]);
+            i += 1;
+        }
+        let ghost homes = self.homes;
+        let mut j: usize = 0;
+        while j < entry.namespaces.len()
+            invariant
+                lawful_ids::<L, P, N>(),
+                0 <= j <= entry.namespaces@.len(),
+                old(self).wf(), old(self).senders@.contains_key(el), old(self).senders@[el] == entry,
+                self.senders@ == old(self).senders@.remove(el),
+                self.homes == homes,
+                hash_map_inv(&self.senders), hash_map_inv(&self.namespaces),
+                forall|n: N| #![trigger self.namespaces@.contains_key(n)]
+                    old(self).namespaces@.contains_key(n) && old(self).namespaces@[n] != el ==>
+                        self.namespaces@.contains_key(n),
+                forall|n: N| #![trigger self.namespaces@.contains_key(n)]
+                    self.namespaces@.contains_key(n) ==> old(self).namespaces@.contains_key(n)
+                        && self.namespaces@[n] == old(self).namespaces@[n],
+            decreases entry.namespaces@.len() - j,
+        {
+            assert(old(self).senders@[el].namespaces@[j as int] == entry.namespaces@[j as int]);
+            self.namespaces.remove(&entry.namespaces[j]);
+            j += 1;
+        }
+        proof {
+            assert forall|o: L, k: int| self.senders@.contains_key(o) && 0 <= k < self.senders@[o].pipelines@.len()
+                implies self.homes@.contains_key(#[trigger] self.senders@[o].pipelines@[k])
+                    && self.homes@[self.senders@[o].pipelines@[k]].event_loop == o by {
+                assert(old(self).senders@[o].pipelines@[k] == self.senders@[o].pipelines@[k]);
+            }
+            assert forall|o: L, k: int| self.senders@.contains_key(o) && 0 <= k < self.senders@[o].namespaces@.len()
+                implies self.namespaces@.contains_key(#[trigger] self.senders@[o].namespaces@[k])
+                    && self.namespaces@[self.senders@[o].namespaces@[k]] == o by {
+                assert(old(self).senders@[o].namespaces@[k] == self.senders@[o].namespaces@[k]);
+            }
+        }
+    }
+
+    /// The event loop that `pipeline` lives in, and where the pipeline is.
+    pub fn home(&self, pipeline: P) -> (r: Option<&PipelineHome<L, C>>)
+        requires lawful_ids::<L, P, N>(), self.wf(),
+        ensures r is Some <==> self.view().homes.contains_key(pipeline),
+            r is Some ==> *r.unwrap() == self.view().homes[pipeline],
+    {
+        self.homes.get(&pipeline)
+    }
+
+    /// Where the pipeline is that `el` speaks for. This is what the constellation goes by, not
+    /// the webview that the message claims. `None`: `el` may not speak for it.
+    pub fn source(&self, el: L, pipeline: P, class: MessageClass) -> (r: Option<C>)
+        requires lawful_ids::<L, P, N>(), self.wf(),
+        ensures
+            r is Some ==> self.view().source_ok(el, pipeline, class),
+            !(class is Sourceless) && self.view().source_ok(el, pipeline, class) ==> r is Some,
+            r is Some && self.view().loops.contains(el) ==> r.unwrap() == self.view().homes[pipeline].context,
+            r is Some && self.view().workers.contains_key(el) ==> r.unwrap() == self.view().workers[el][pipeline],
+    {
+        proof { reveal(obeys_concrete_eq); }
+        let entry = self.senders.get(&el)?;
+        if entry.worker {
+            match class {
+                MessageClass::AnySender | MessageClass::Sourceless => match entry.clients.get(&pipeline) {
+                    Some(context) => Some(*context),
+                    None => None,
+                },
+                MessageClass::Documents => None,
+            }
+        } else {
+            match self.homes.get(&pipeline) {
+                Some(home) => if home.event_loop.eq(&el) { Some(home.context) } else { None },
+                None => None,
+            }
+        }
+    }
+
+    fn claim_holds<S: PartialEq, G: PartialEq>(&self, el: L, source: &SourceFacts<S, G>, claim: &Claim<L, P, N, S, G>) -> (r: bool)
+        requires lawful_ids::<L, P, N>(), obeys_concrete_eq::<S>(), obeys_concrete_eq::<G>(), self.wf(),
+        ensures r == self.view().claim_ok(el, *source, *claim),
+    {
+        proof { reveal(obeys_concrete_eq); }
+        match claim {
+            Claim::Pipeline(pipeline) => match self.homes.get(pipeline) {
+                Some(home) => home.event_loop.eq(&el),
+                None => false,
+            },
+            Claim::Owned(owner) => match owner {
+                Some(owner) => owner.eq(&el),
+                None => true,
+            },
+            Claim::New(namespace) => match self.namespaces.get(namespace) {
+                Some(owner) => owner.eq(&el),
+                None => false,
+            },
+            Claim::Reach(group) => group.is_none() || same_site(group, &source.group),
+            Claim::Origin(site) => site.is_none() || same_site(site, &source.granted),
+            Claim::Url(site) => site.is_none() || same_site(site, &source.granted) || same_site(site, &source.url),
+            Claim::Fact(holds) => *holds,
+        }
+    }
+
+    /// Whether the constellation acts on a message that arrived on the channel of `el` and
+    /// claims to come from `pipeline`. All or nothing: one bad claim refuses the message.
+    pub fn admits<S: PartialEq, G: PartialEq>(&self, el: L, pipeline: P, class: MessageClass,
+        source: &SourceFacts<S, G>, claims: &Vec<Claim<L, P, N, S, G>>) -> (r: bool)
+        requires lawful_ids::<L, P, N>(), obeys_concrete_eq::<S>(), obeys_concrete_eq::<G>(), self.wf(),
+        ensures r == self.view().admits(el, pipeline, class, *source, claims@),
+    {
+        let known = match class {
+            MessageClass::Sourceless => self.senders.contains_key(&el),
+            _ => self.source(el, pipeline, class).is_some(),
+        };
+        if !known { return false; }
+        let mut i: usize = 0;
+        while i < claims.len()
+            invariant
+                0 <= i <= claims@.len(),
+                lawful_ids::<L, P, N>(), obeys_concrete_eq::<S>(), obeys_concrete_eq::<G>(), self.wf(),
+                forall|k: int| 0 <= k < i ==> self.view().claim_ok(el, *source, #[trigger] claims@[k]),
+            decreases claims@.len() - i,
+        {
+            if !self.claim_holds(el, source, &claims[i]) {
+                assert(!self.view().claim_ok(el, *source, claims@[i as int]));
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+/// No event loop but its home can speak for a pipeline, whatever it sends: neither as the source
+/// nor by naming it. Workers can as a source only if its document connected to them.
+pub proof fn lemma_only_home_speaks_for_pipeline<L, P, N, C, S, G>(
+    s: SendersView<L, P, N, C>, home: L, sender: L, victim: P, pipeline: P, class: MessageClass,
+    source: SourceFacts<S, G>, claims: Seq<Claim<L, P, N, S, G>>, i: int)
+    requires
+        s.homes.contains_key(victim), s.homes[victim].event_loop == home, sender != home,
+        s.admits(sender, pipeline, class, source, claims),
+    ensures
+        pipeline == victim && !(class is Sourceless) ==>
+            class is AnySender && s.workers.contains_key(sender) && s.workers[sender].contains_key(victim),
+        0 <= i < claims.len() ==> claims[i] != Claim::<L, P, N, S, G>::Pipeline(victim)
+            && claims[i] != Claim::<L, P, N, S, G>::Owned(Some(home)),
+{
+    if 0 <= i < claims.len() { assert(s.claim_ok(sender, source, claims[i])); }
+}
+
+/// An accepted origin is opaque or of the site that the source pipeline was granted, and a
+/// referrer is that or of the site of its own URL.
+pub proof fn lemma_admitted_origin_is_granted<L, P, N, C, S, G>(
+    s: SendersView<L, P, N, C>, sender: L, pipeline: P, class: MessageClass,
+    source: SourceFacts<S, G>, claims: Seq<Claim<L, P, N, S, G>>, i: int)
+    requires s.admits(sender, pipeline, class, source, claims), 0 <= i < claims.len(),
+    ensures
+        claims[i] is Origin && claims[i]->Origin_0 is Some ==> claims[i]->Origin_0 == source.granted,
+        claims[i] is Url && claims[i]->Url_0 is Some ==>
+            claims[i]->Url_0 == source.granted || claims[i]->Url_0 == source.url,
+        claims[i] is Reach && claims[i]->Reach_0 is Some ==> claims[i]->Reach_0 == source.group,
+{
+    assert(s.claim_ok(sender, source, claims[i]));
+}
+
+/// Ids that two senders made up are never equal: they are in different namespaces. So one
+/// cannot take an id before the other uses it.
+pub proof fn lemma_new_ids_are_disjoint<L, P, N, C, S, G>(
+    s: SendersView<L, P, N, C>, a: L, b: L, n: N, m: N, sa: SourceFacts<S, G>, sb: SourceFacts<S, G>)
+    requires
+        a != b,
+        s.claim_ok(a, sa, Claim::<L, P, N, S, G>::New(n)),
+        s.claim_ok(b, sb, Claim::<L, P, N, S, G>::New(m)),
+    ensures n != m,
+{
+}
+
+// ---------------------------------------------------------------------------------------------
+// Message ports: they move between event loops, so the right to use one moves with them
+
+/// Who may use a port.
+pub struct PortRecord<L> {
+    /// Made the port, or was sent it.
+    holders: HashSet<L>,
+    /// Whether a holder put the port into a message to another event loop.
+    posted: bool,
+}
+
+pub struct PortHolders<L, P> {
+    ports: HashMap<P, PortRecord<L>>,
+}
+
+/// Abstract state of one port.
+#[cfg(verus_keep_ghost)]
+pub ghost struct PortView<L> {
+    pub holders: Set<L>,
+    pub posted: bool,
+}
+
+pub open spec fn port_held<L, P>(ports: Map<P, PortView<L>>, el: L, port: P) -> bool {
+    ports.contains_key(port) && ports[port].holders.contains(el)
+}
+
+pub open spec fn port_create<L, P>(ports: Map<P, PortView<L>>, el: L, port: P) -> Map<P, PortView<L>> {
+    if ports.contains_key(port) { ports } else {
+        ports.insert(port, PortView { holders: Set::empty().insert(el), posted: false })
+    }
+}
+
+pub open spec fn port_post<L, P>(ports: Map<P, PortView<L>>, el: L, port: P) -> Map<P, PortView<L>> {
+    if !port_held(ports, el, port) { ports } else {
+        ports.insert(port, PortView { posted: true, ..ports[port] })
+    }
+}
+
+pub open spec fn port_deliver<L, P>(ports: Map<P, PortView<L>>, el: L, port: P) -> Map<P, PortView<L>> {
+    if !ports.contains_key(port) || !ports[port].posted { ports } else {
+        ports.insert(port, PortView { holders: ports[port].holders.insert(el), ..ports[port] })
+    }
+}
+
+impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy> PortHolders<L, P> {
+    pub closed spec fn view(&self) -> Map<P, PortView<L>> {
+        self.ports@.map_values(|r: PortRecord<L>| PortView { holders: r.holders@, posted: r.posted })
+    }
+
+    pub closed spec fn wf(&self) -> bool {
+        &&& hash_map_inv(&self.ports)
+        &&& forall|p: P| #[trigger] self.ports@.contains_key(p) ==> hash_set_inv(&self.ports@[p].holders)
+    }
+
+    pub fn new() -> (r: Self)
+        ensures r.wf(), r.view() == Map::<P, PortView<L>>::empty(),
+    {
+        let r = PortHolders { ports: HashMap::new() };
+        proof { assert(r.view() =~= Map::<P, PortView<L>>::empty()); }
+        r
+    }
+
+    /// `el` made `port`. Does nothing if the port exists.
+    pub fn create(&mut self, el: L, port: P)
+        requires lawful_port_ids::<L, P>(), old(self).wf(),
+        ensures final(self).wf(), final(self).view() == port_create(old(self).view(), el, port),
+    {
+        if !self.ports.contains_key(&port) {
+            let mut holders = HashSet::new();
+            holders.insert(el);
+            self.ports.insert(port, PortRecord { holders, posted: false });
+        }
+        proof { assert(self.view() =~= port_create(old(self).view(), el, port)); }
+    }
+
+    /// `el` sent a message that contains `port` towards another event loop.
+    pub fn post(&mut self, el: L, port: P)
+        requires lawful_port_ids::<L, P>(), old(self).wf(),
+        ensures final(self).wf(), final(self).view() == port_post(old(self).view(), el, port),
+    {
+        if let Some(record) = self.ports.remove(&port) {
+            let posted = record.posted || record.holders.contains(&el);
+            self.ports.insert(port, PortRecord { holders: record.holders, posted });
+        }
+        proof { assert(self.view() =~= port_post(old(self).view(), el, port)); }
+    }
+
+    /// A message that contains `port` is about to be delivered to `el`.
+    pub fn deliver(&mut self, el: L, port: P)
+        requires lawful_port_ids::<L, P>(), old(self).wf(),
+        ensures final(self).wf(), final(self).view() == port_deliver(old(self).view(), el, port),
+    {
+        if let Some(record) = self.ports.remove(&port) {
+            let posted = record.posted;
+            let mut holders = record.holders;
+            if posted { holders.insert(el); }
+            self.ports.insert(port, PortRecord { holders, posted });
+        }
+        proof { assert(self.view() =~= port_deliver(old(self).view(), el, port)); }
+    }
+
+    pub fn remove(&mut self, port: P)
+        requires lawful_port_ids::<L, P>(), old(self).wf(),
+        ensures final(self).wf(), final(self).view() == old(self).view().remove(port),
+    {
+        self.ports.remove(&port);
+        proof { assert(self.view() =~= old(self).view().remove(port)); }
+    }
+
+    fn holds(&self, el: L, port: P) -> (r: bool)
+        requires lawful_port_ids::<L, P>(), self.wf(),
+        ensures r == port_held(self.view(), el, port),
+    {
+        match self.ports.get(&port) {
+            Some(record) => record.holders.contains(&el),
+            None => false,
+        }
+    }
+
+    /// Whether `el` may move, close or entangle `port`: it is or was in that loop. A port that
+    /// does not exist (any more) may be named, that has no effect.
+    pub fn may_use(&self, el: L, port: P) -> (r: bool)
+        requires lawful_port_ids::<L, P>(), self.wf(),
+        ensures r == (!self.view().contains_key(port) || port_held(self.view(), el, port)),
+    {
+        !self.ports.contains_key(&port) || self.holds(el, port)
+    }
+
+    /// Whether `el` may send a message to `port`, whose other end is `peer`.
+    pub fn may_send_to(&self, el: L, port: P, peer: Option<P>) -> (r: bool)
+        requires lawful_port_ids::<L, P>(), self.wf(),
+        ensures r == (!self.view().contains_key(port) || port_held(self.view(), el, port)
+            || (peer is Some && port_held(self.view(), el, peer.unwrap()))),
+    {
+        self.may_use(el, port) || match peer {
+            Some(peer) => self.holds(el, peer),
+            None => false,
+        }
+    }
+}
+
+/// One step on the ports of the constellation: what an event loop asked for, or a delivery.
+#[cfg(verus_keep_ghost)]
+pub ghost enum PortStep<L, P> {
+    Create(L, P),
+    Post(L, P),
+    Deliver(L, P),
+}
+
+pub open spec fn port_run<L, P>(ports: Map<P, PortView<L>>, steps: Seq<PortStep<L, P>>) -> Map<P, PortView<L>>
+    decreases steps.len(),
+{
+    if steps.len() == 0 { ports } else {
+        let before = port_run(ports, steps.drop_last());
+        match steps.last() {
+            PortStep::Create(el, p) => port_create(before, el, p),
+            PortStep::Post(el, p) => port_post(before, el, p),
+            PortStep::Deliver(el, p) => port_deliver(before, el, p),
+        }
+    }
+}
+
+/// A port that `owner` alone holds and never sends away stays its own, whatever other loops
+/// create or post and whatever is delivered to them.
+pub proof fn lemma_unsent_port_stays_private<L, P>(
+    ports: Map<P, PortView<L>>, steps: Seq<PortStep<L, P>>, owner: L, other: L, port: P)
+    requires
+        ports.contains_key(port),
+        ports[port] == (PortView { holders: Set::empty().insert(owner), posted: false }),
+        forall|i: int| 0 <= i < steps.len() ==> #[trigger] steps[i] != PortStep::Post(owner, port),
+        other != owner,
+    ensures
+        port_run(ports, steps).contains_key(port),
+        port_run(ports, steps)[port] == ports[port],
+        !port_held(port_run(ports, steps), other, port),
+    decreases steps.len(),
+{
+    if steps.len() > 0 {
+        let before = steps.drop_last();
+        assert forall|i: int| 0 <= i < before.len() implies #[trigger] before[i] != PortStep::Post(owner, port) by {
+            assert(before[i] == steps[i]);
+        }
+        lemma_unsent_port_stays_private(ports, before, owner, other, port);
+        assert(steps.last() == steps[steps.len() - 1]);
+    }
+}
+
+/// A loop holds an existing port only if it already did, or if a message with it was delivered
+/// to that loop.
+pub proof fn lemma_port_held_only_by_delivery<L, P>(
+    ports: Map<P, PortView<L>>, steps: Seq<PortStep<L, P>>, el: L, port: P)
+    requires
+        ports.contains_key(port), !port_held(ports, el, port),
+        forall|i: int| 0 <= i < steps.len() ==> #[trigger] steps[i] != PortStep::Deliver(el, port),
+    ensures port_run(ports, steps).contains_key(port), !port_held(port_run(ports, steps), el, port),
+    decreases steps.len(),
+{
+    if steps.len() > 0 {
+        let before = steps.drop_last();
+        assert forall|i: int| 0 <= i < before.len() implies #[trigger] before[i] != PortStep::Deliver(el, port) by {
+            assert(before[i] == steps[i]);
+        }
+        lemma_port_held_only_by_delivery(ports, before, el, port);
+        assert(steps.last() == steps[steps.len() - 1]);
+    }
+}
+
 } // verus!
 
 #[cfg(all(test, not(verus_keep_ghost)))]
@@ -909,5 +1614,111 @@ mod tests {
         let sandboxed = first.after_move(response("a.com")).unwrap();
         assert_eq!(sandboxed.granted(), None);
         assert!(sandboxed.admits_url(&site("a.com")));
+    }
+
+    type Senders = ScriptSenders<u8, u32, u16, char>;
+    type TestClaim = Claim<u8, u32, u16, &'static str, u8>;
+
+    const LOOP: u8 = 1;
+    const OTHER: u8 = 2;
+    const WORKERS: u8 = 3;
+
+    /// Pipeline 10 lives in LOOP, 20 in OTHER. WORKERS are used by the document of 20.
+    fn senders() -> Senders {
+        let mut senders = Senders::new();
+        assert!(senders.add_sender(LOOP, false) && senders.add_namespace(LOOP, 100));
+        assert!(senders.add_sender(OTHER, false) && senders.add_namespace(OTHER, 200));
+        assert!(senders.add_sender(WORKERS, true) && senders.add_namespace(WORKERS, 300));
+        assert!(senders.add_pipeline(LOOP, 10, 'a') && senders.add_pipeline(OTHER, 20, 'b'));
+        assert!(senders.add_client(WORKERS, 20, 'b'));
+        senders
+    }
+
+    fn admits(senders: &Senders, sender: u8, source: u32, class: MessageClass, claim: TestClaim) -> bool {
+        let facts = SourceFacts { granted: Some("a.com"), url: Some("b.com"), group: Some(7) };
+        senders.admits(sender, source, class, &facts, &vec![Claim::Fact(true), claim])
+    }
+
+    #[test]
+    fn only_the_home_speaks_for_a_pipeline() {
+        let senders = senders();
+        let allowed = |sender, source, class| admits(&senders, sender, source, class, Claim::Fact(true));
+        assert!(allowed(LOOP, 10, MessageClass::Documents));
+        for class in [MessageClass::Documents, MessageClass::AnySender] {
+            assert!(!allowed(LOOP, 20, class));
+            assert!(senders.source(LOOP, 20, class).is_none());
+            // A pipeline and a sender that do not exist.
+            assert!(!allowed(LOOP, 30, class));
+            assert!(!allowed(9, 10, class));
+        }
+        assert!(allowed(LOOP, 20, MessageClass::Sourceless));
+        assert!(!allowed(9, 10, MessageClass::Sourceless));
+
+        // Workers speak for connected documents, but not as if they were them.
+        assert!(allowed(WORKERS, 20, MessageClass::AnySender));
+        assert!(!allowed(WORKERS, 20, MessageClass::Documents));
+        assert!(!allowed(WORKERS, 10, MessageClass::AnySender));
+        assert_eq!(senders.source(WORKERS, 20, MessageClass::AnySender), Some('b'));
+    }
+
+    #[test]
+    fn claims_of_messages() {
+        let senders = senders();
+        let allowed = |claim| admits(&senders, LOOP, 10, MessageClass::Documents, claim);
+        assert!(allowed(Claim::Pipeline(10)));
+        assert!(!allowed(Claim::Pipeline(20)) && !allowed(Claim::Pipeline(30)));
+        assert!(allowed(Claim::Owned(Some(LOOP))) && allowed(Claim::Owned(None)));
+        assert!(!allowed(Claim::Owned(Some(OTHER))));
+        assert!(allowed(Claim::New(100)));
+        assert!(!allowed(Claim::New(200)) && !allowed(Claim::New(400)));
+        assert!(allowed(Claim::Reach(Some(7))) && allowed(Claim::Reach(None)));
+        assert!(!allowed(Claim::Reach(Some(8))));
+        assert!(allowed(Claim::Origin(Some("a.com"))) && allowed(Claim::Origin(None)));
+        assert!(!allowed(Claim::Origin(Some("b.com"))));
+        assert!(allowed(Claim::Url(Some("a.com"))) && allowed(Claim::Url(Some("b.com"))));
+        assert!(!allowed(Claim::Url(Some("c.com"))));
+        assert!(!allowed(Claim::Fact(false)));
+    }
+
+    #[test]
+    fn homes_do_not_change() {
+        let mut senders = senders();
+        assert!(!senders.add_sender(LOOP, true));
+        assert!(!senders.add_pipeline(LOOP, 20, 'a'));
+        assert!(!senders.add_pipeline(WORKERS, 30, 'a'));
+        assert!(!senders.add_namespace(LOOP, 200));
+        assert!(!senders.add_client(LOOP, 20, 'a'));
+        assert_eq!(senders.home(20).map(|home| home.event_loop), Some(OTHER));
+
+        senders.forget(OTHER);
+        assert!(senders.home(20).is_none());
+        assert!(!admits(&senders, OTHER, 20, MessageClass::Documents, Claim::Fact(true)));
+        assert!(!admits(&senders, OTHER, 20, MessageClass::Sourceless, Claim::Fact(true)));
+        assert!(admits(&senders, LOOP, 10, MessageClass::Documents, Claim::New(100)));
+    }
+
+    #[test]
+    fn ports_move_only_with_messages() {
+        let mut ports = PortHolders::<u8, u32>::new();
+        ports.create(LOOP, 1);
+        ports.create(LOOP, 2);
+        assert!(ports.may_use(LOOP, 1) && !ports.may_use(OTHER, 1));
+
+        // Nobody else can make or send the port, and nothing is delivered that was not sent.
+        ports.create(OTHER, 1);
+        ports.post(OTHER, 1);
+        ports.deliver(OTHER, 1);
+        assert!(!ports.may_use(OTHER, 1));
+        assert!(!ports.may_send_to(OTHER, 1, Some(2)));
+
+        ports.post(LOOP, 2);
+        ports.deliver(OTHER, 2);
+        assert!(ports.may_use(OTHER, 2) && !ports.may_use(OTHER, 1));
+        // It has the other end now.
+        assert!(ports.may_send_to(OTHER, 1, Some(2)) && !ports.may_send_to(WORKERS, 1, Some(2)));
+
+        ports.remove(2);
+        assert!(!ports.may_send_to(OTHER, 1, Some(2)));
+        assert!(ports.may_use(WORKERS, 2));
     }
 }

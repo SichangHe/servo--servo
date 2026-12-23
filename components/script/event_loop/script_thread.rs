@@ -3178,6 +3178,7 @@ impl ScriptThread {
                     let window_proxy = WindowProxy::new_dissimilar_origin(
                         cx,
                         window.upcast::<GlobalScope>(),
+                        pipeline_id,
                         browsing_context_id,
                         source_webview,
                         last.as_deref(),

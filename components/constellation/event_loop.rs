@@ -68,6 +68,9 @@ impl EventLoop {
         let script_to_embedder_sender = ScriptToEmbedderChan::new(embedder_chan, eventloop_waker);
 
         let event_loop_id = ScriptEventLoopId::new();
+        let pipeline_namespace_id = constellation.next_pipeline_namespace_id();
+        let script_to_constellation_sender =
+            constellation.add_script_event_loop(event_loop_id, pipeline_namespace_id)?;
         let resource_threads = if is_private {
             &constellation.private_resource_threads
         } else {
@@ -83,7 +86,7 @@ impl EventLoop {
 
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
-            script_to_constellation_sender: constellation.script_sender.clone(),
+            script_to_constellation_sender,
             script_to_embedder_sender,
             namespace_request_sender: constellation.namespace_ipc_sender.clone(),
             #[cfg(feature = "devtools")]
@@ -97,7 +100,7 @@ impl EventLoop {
             memory_profiler_sender: constellation.mem_profiler_chan.clone(),
             constellation_to_script_sender: script_chan,
             constellation_to_script_receiver: script_port,
-            pipeline_namespace_id: constellation.next_pipeline_namespace_id(),
+            pipeline_namespace_id,
             cross_process_paint_api: constellation.paint_proxy.cross_process_paint_api.clone(),
             #[cfg(feature = "webgl")]
             webgl_chan: constellation

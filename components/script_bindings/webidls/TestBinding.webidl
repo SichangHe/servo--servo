@@ -636,6 +636,14 @@ partial interface TestBinding {
   readonly attribute boolean semiExposedBoolFromPartialInterface;
 };
 
+// Messages that a compromised script event loop could send in the name of another one.
+[Exposed=(Window)]
+partial interface TestBinding {
+  readonly attribute DOMString pipelineId;
+  undefined forgeConstellationMessages(DOMString kind, DOMString victim, DOMString url,
+                                       boolean asVictim);
+};
+
 callback SimpleCallback = undefined(any value);
 callback callbackWithOnlyOneOptionalArg = Promise<undefined> (optional any reason);
 

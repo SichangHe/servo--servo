@@ -89,6 +89,11 @@ impl MessagePortImpl {
         self.entangled_port
     }
 
+    /// Messages that arrived while the port was disabled or in transfer.
+    pub fn buffered_tasks(&self) -> impl Iterator<Item = &PortMessageTask> {
+        self.message_buffer.iter().flatten()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
     pub fn disentangle(&mut self) -> Option<MessagePortId> {
         self.entangled_port.take()

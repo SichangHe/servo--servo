@@ -115,7 +115,7 @@ use embedder_traits::{
     GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
-    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
+    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate,
     WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::default::Size2D as UntypedSize2D;
@@ -168,8 +168,8 @@ use servo_constellation_traits::{
     IFrameLoadInfo, IFrameLoadInfoWithData, IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg,
     MovedNavigation, NavigationHistoryBehavior, NavigationKey, PaintMetricEvent, PortMessageTask,
     PortTransferInfo, RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
-    ScriptToConstellationMessage, ScrollStateUpdate, ServiceWorkerAlgorithm,
-    ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+    ScriptToConstellationMessage, ScriptToConstellationSender, ScrollStateUpdate,
+    ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
     SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
     UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
@@ -197,6 +197,10 @@ use crate::pipeline::Pipeline;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
 use crate::sharedworker::{SharedWorkerManagerHost, SharedWorkerUnprivilegedContent};
+
+mod script_messages;
+
+use script_messages::{ScriptMessageState, StampedScriptMessage, refuse_script_message};
 
 struct PendingApprovalNavigation {
     load_data: LoadData,
@@ -348,12 +352,14 @@ pub struct Constellation<STF, SWF> {
 
     /// An IPC channel for script threads to send messages to the constellation.
     /// This is the script threads' view of `script_receiver`.
-    pub(crate) script_sender: GenericSender<(WebViewId, PipelineId, ScriptToConstellationMessage)>,
+    script_sender: Sender<StampedScriptMessage>,
 
     /// A channel for the constellation to receive messages from script threads.
     /// This is the constellation's view of `script_sender`.
-    script_receiver:
-        Receiver<Result<(WebViewId, PipelineId, ScriptToConstellationMessage), SendError>>,
+    script_receiver: Receiver<StampedScriptMessage>,
+
+    /// Which sender may speak for which pipeline and use which ids.
+    script_messages: ScriptMessageState,
 
     /// A handle to register components for hang monitoring.
     /// None when in multiprocess mode.
@@ -458,12 +464,23 @@ pub struct Constellation<STF, SWF> {
     pub(crate) bluetooth_ipc_sender: GenericSender<BluetoothRequest>,
 
     /// A map of origin to sender to a Service worker manager.
-    sw_managers: HashMap<ImmutableOrigin, GenericSender<ServiceWorkerMsg>>,
+    sw_managers: HashMap<
+        ImmutableOrigin,
+        (
+            ScriptEventLoopId,
+            GenericSender<ServiceWorkerMsg>,
+            ScriptToConstellationSender,
+        ),
+    >,
 
     /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
     shared_worker_managers: HashMap<
         SharedWorkerManagerKey,
-        (ScriptEventLoopId, GenericSender<SharedWorkerManagerMessage>),
+        (
+            ScriptEventLoopId,
+            GenericSender<SharedWorkerManagerMessage>,
+            ScriptToConstellationSender,
+        ),
     >,
     shared_worker_manager_hosts: HashMap<ScriptEventLoopId, SharedWorkerManagerHost>,
     shared_worker_exit_sender: Sender<ScriptEventLoopId>,
@@ -684,9 +701,7 @@ where
             .name("Constellation".to_owned())
             .spawn(move || {
                 servo_base::threadboost::boost_thread(ThreadPriority::Elevated, BoostAffinity::Boost);
-                let (script_ipc_sender, script_ipc_receiver) =
-                    generic_channel::channel().expect("ipc channel failure");
-                let script_receiver = script_ipc_receiver.route_preserving_errors();
+                let (script_sender, script_receiver) = unbounded();
 
                 let (namespace_ipc_sender, namespace_ipc_receiver) =
                     generic_channel::channel().expect("ipc channel failure");
@@ -752,13 +767,14 @@ where
                     service_workers_pending_update: Default::default(),
                     namespace_receiver,
                     namespace_ipc_sender,
-                    script_sender: script_ipc_sender,
+                    script_sender,
                     background_hang_monitor_sender: background_hang_monitor_ipc_sender,
                     background_hang_monitor_receiver,
                     background_monitor_register,
                     background_monitor_register_join_handle,
                     background_monitor_control_sender,
                     script_receiver,
+                    script_messages: Default::default(),
                     embedder_to_constellation_receiver,
                     layout_factory,
                     embedder_proxy: state.embedder_proxy,
@@ -1299,6 +1315,15 @@ where
             return;
         };
 
+        if !self.add_pipeline_home(
+            event_loop.id(),
+            new_pipeline_id,
+            webview_id,
+            browsing_context_id,
+        ) {
+            return;
+        }
+
         let user_content_manager_id = self
             .webviews
             .get(&webview_id)
@@ -1458,7 +1483,7 @@ where
             ServiceWorkerManager(ServiceWorkerManagerMsg),
             SharedWorkerManagerExited(ScriptEventLoopId),
             PipelineNamespace(PipelineNamespaceRequest),
-            Script((WebViewId, PipelineId, ScriptToConstellationMessage)),
+            Script(StampedScriptMessage),
             BackgroundHangMonitor(HangAlert),
             Embedder(EmbedderToConstellationMessage),
             #[cfg_attr(not(feature = "multiprocess"), expect(unused))]
@@ -1502,10 +1527,10 @@ where
                     .recv(&self.namespace_receiver)
                     .expect("Unexpected script channel panic in constellation")
                     .map(Request::PipelineNamespace),
-                2 => oper
-                    .recv(&self.script_receiver)
-                    .expect("Unexpected script channel panic in constellation")
-                    .map(Request::Script),
+                2 => Ok(Request::Script(
+                    oper.recv(&self.script_receiver)
+                        .expect("Unexpected script channel panic in constellation"),
+                )),
                 3 => oper
                     .recv(&self.background_hang_monitor_receiver)
                     .expect("Unexpected BHM channel panic in constellation")
@@ -1537,7 +1562,7 @@ where
             Request::SharedWorkerManagerExited(manager_id) => {
                 if let Some(host) = self.shared_worker_manager_hosts.remove(&manager_id) {
                     self.shared_worker_managers
-                        .retain(|_, (id, _)| *id != manager_id);
+                        .retain(|_, (id, ..)| *id != manager_id);
                     match host {
                         SharedWorkerManagerHost::Thread(handle) => {
                             if handle.join().is_err() {
@@ -1626,7 +1651,7 @@ where
                         }
                     });
                 if pending_update.pipelines.is_empty() {
-                    if let Some(manager) = self.sw_managers.get(&origin) {
+                    if let Some((_, manager, _)) = self.sw_managers.get(&origin) {
                         if manager
                             .send(ServiceWorkerMsg::FinishInstall(worker_id))
                             .is_err()
@@ -1953,16 +1978,23 @@ where
                 evaluation_id,
                 Err(JavaScriptEvaluationError::InternalError),
             );
+        } else {
+            self.note_script_evaluation(evaluation_id, pipeline.event_loop.id());
         }
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn handle_request_from_script(
-        &mut self,
-        message: (WebViewId, PipelineId, ScriptToConstellationMessage),
-    ) {
-        let (webview_id, source_pipeline_id, content) = message;
+    fn handle_request_from_script(&mut self, (sender, message): StampedScriptMessage) {
+        let Some(message) = message else {
+            return self.handle_script_channel_closed(sender);
+        };
+        let admitted = self.admit_script_message(sender, &message);
+        let (_, source_pipeline_id, content) = message;
         trace_script_msg!(content, "{source_pipeline_id}: {content:?}");
+        let Some(webview_id) = admitted else {
+            warn!("{source_pipeline_id}: Refused {content:?} from {sender:?}");
+            return refuse_script_message(content);
+        };
 
         match content {
             ScriptToConstellationMessage::ConnectSharedWorker(request) => {
@@ -2003,14 +2035,8 @@ where
             ScriptToConstellationMessage::NewBroadcastChannelRouter(
                 router_id,
                 response_sender,
-                origin,
+                _,
             ) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
-                    .is_err()
-                {
-                    return warn!("Attempt to add broadcast router from an unexpected origin.");
-                }
                 self.broadcast_channels
                     .new_broadcast_channel_router(router_id, response_sender);
             },
@@ -2019,12 +2045,6 @@ where
                 channel_name,
                 origin,
             ) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
-                    .is_err()
-                {
-                    return warn!("Attempt to add channel name from an unexpected origin.");
-                }
                 self.broadcast_channels
                     .new_broadcast_channel_name_in_router(router_id, channel_name, origin);
             },
@@ -2033,34 +2053,14 @@ where
                 channel_name,
                 origin,
             ) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
-                    .is_err()
-                {
-                    return warn!("Attempt to remove channel name from an unexpected origin.");
-                }
                 self.broadcast_channels
                     .remove_broadcast_channel_name_in_router(router_id, channel_name, origin);
             },
-            ScriptToConstellationMessage::RemoveBroadcastChannelRouter(router_id, origin) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
-                    .is_err()
-                {
-                    return warn!("Attempt to remove broadcast router from an unexpected origin.");
-                }
+            ScriptToConstellationMessage::RemoveBroadcastChannelRouter(router_id, _) => {
                 self.broadcast_channels
                     .remove_broadcast_channel_router(router_id);
             },
             ScriptToConstellationMessage::ScheduleBroadcast(router_id, message) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &message.origin)
-                    .is_err()
-                {
-                    return warn!(
-                        "Attempt to schedule broadcast from an origin not matching the origin of the msg."
-                    );
-                }
                 self.broadcast_channels
                     .schedule_broadcast(router_id, message);
             },
@@ -2073,13 +2073,18 @@ where
             ScriptToConstellationMessage::DiscardTopLevelBrowsingContext => {
                 self.handle_close_top_level_browsing_context(webview_id);
             },
-            ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load_info) => {
+            ScriptToConstellationMessage::ScriptLoadedURLInIFrame(mut load_info) => {
+                load_info.info.webview_id = webview_id;
                 self.handle_script_loaded_url_in_iframe_msg(load_info);
             },
-            ScriptToConstellationMessage::ScriptNewIFrame(load_info) => {
+            ScriptToConstellationMessage::ScriptNewIFrame(mut load_info) => {
+                load_info.info.webview_id = webview_id;
                 self.handle_script_new_iframe(load_info);
             },
-            ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info) => {
+            ScriptToConstellationMessage::CreateAuxiliaryWebView(mut load_info) => {
+                if let Some(opener) = self.webview_of_pipeline(load_info.opener_pipeline_id) {
+                    load_info.opener_webview_id = opener;
+                }
                 self.handle_script_new_auxiliary(load_info);
             },
             ScriptToConstellationMessage::ChangeRunningAnimationsState(animation_state) => {
@@ -2216,8 +2221,14 @@ where
             ScriptToConstellationMessage::CreateCanvasPaintThread(size, response_sender) => {
                 self.handle_create_canvas_paint_thread_msg(size, response_sender)
             },
-            ScriptToConstellationMessage::LogEntry(event_loop_id, thread_name, entry) => {
-                self.handle_log_entry(event_loop_id, thread_name, entry);
+            ScriptToConstellationMessage::LogEntry(_, thread_name, entry) => {
+                self.handle_log_entry(Some(sender), thread_name, entry);
+            },
+            ScriptToConstellationMessage::RequestPipelineNamespace(response_sender) => {
+                let namespace = self.new_namespace_for_script(sender);
+                if let Err(error) = response_sender.send(namespace) {
+                    warn!("Sending reply to request pipeline namespace failed ({error:?}).");
+                }
             },
             ScriptToConstellationMessage::GetBrowsingContextInfo(pipeline_id, response_sender) => {
                 let result = self
@@ -2308,7 +2319,10 @@ where
                 self.handle_serviceworker_algorithm(source_pipeline_id, algorithm);
             },
             ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, scope_url) => {
-                if let Some(mgr) = self.sw_managers.get(&scope_url.origin()) {
+                if let Some((workers, ..)) = self.sw_managers.get(&scope_url.origin()) {
+                    self.deliver_message(*workers, &msg_vec.data);
+                }
+                if let Some((_, mgr, _)) = self.sw_managers.get(&scope_url.origin()) {
                     let _ = mgr.send(ServiceWorkerMsg::ForwardDOMMessage(msg_vec, scope_url));
                 } else {
                     warn!("Unable to forward DOMMessage for postMessage call");
@@ -2422,25 +2436,11 @@ where
                     let _ = event_loop.send(ScriptThreadMessage::TriggerGarbageCollection);
                 }
             },
-            ScriptToConstellationMessage::AcquireWakeLock(type_) => match type_ {
-                WakeLockType::Screen => {
-                    self.screen_wake_lock_count += 1;
-                    if self.screen_wake_lock_count == 1 &&
-                        let Err(e) = self.wake_lock_provider.acquire(type_)
-                    {
-                        warn!("Failed to acquire screen wake lock: {e}");
-                    }
-                },
+            ScriptToConstellationMessage::AcquireWakeLock(type_) => {
+                self.change_wake_locks(sender, type_, true);
             },
-            ScriptToConstellationMessage::ReleaseWakeLock(type_) => match type_ {
-                WakeLockType::Screen => {
-                    self.screen_wake_lock_count = self.screen_wake_lock_count.saturating_sub(1);
-                    if self.screen_wake_lock_count == 0 &&
-                        let Err(e) = self.wake_lock_provider.release(type_)
-                    {
-                        warn!("Failed to release screen wake lock: {e}");
-                    }
-                },
+            ScriptToConstellationMessage::ReleaseWakeLock(type_) => {
+                self.change_wake_locks(sender, type_, false);
             },
             ScriptToConstellationMessage::AddTupleToUpgradeInsecureNavigationsSet(tuple) => {
                 let browsing_context_id = match self.pipelines.get(&source_pipeline_id) {
@@ -2550,13 +2550,20 @@ where
             &self.public_storage_threads
         }
         .scoped_to(ScriptEventLoopId::new());
-        request.creation.init.script_to_constellation_chan = self.script_sender.clone();
         request.creation.init.pipeline_id = pipeline_id;
         request.creation.init.online = self.online;
         request.creation.webview_id = webview_id;
         request.creation.browsing_context_id = pipeline.browsing_context_id;
         if !self.shared_worker_managers.contains_key(&key) {
             let manager_id = ScriptEventLoopId::new();
+            let script_sender = match self.add_worker_sender(manager_id, origin.clone()) {
+                Ok(script_sender) => script_sender,
+                Err(error) => {
+                    warn!("Failed to create SharedWorker sender: {error}");
+                    self.reject_shared_worker_connection(*request);
+                    return;
+                },
+            };
             let (sender, host) = match SharedWorkerUnprivilegedContent::spawn(
                 self,
                 origin,
@@ -2577,9 +2584,14 @@ where
             ));
             self.shared_worker_manager_hosts.insert(manager_id, host);
             self.shared_worker_managers
-                .insert(key.clone(), (manager_id, sender));
+                .insert(key.clone(), (manager_id, sender, script_sender));
         }
-        let (_, manager) = &self.shared_worker_managers[&key];
+        let (manager_id, _, script_sender) = &self.shared_worker_managers[&key];
+        let manager_id = *manager_id;
+        request.creation.init.script_to_constellation_chan = script_sender.clone();
+        self.add_worker_client(manager_id, pipeline_id, false);
+        self.deliver_port_transfer(manager_id, &request.port);
+        let (_, manager, _) = &self.shared_worker_managers[&key];
         let failure_reply = request.reply.clone();
         let port_id = *request.port.message_port_id();
         let blob_transfer = request.creation.url.transfer_guard();
@@ -2633,7 +2645,7 @@ where
         {
             return;
         }
-        for (_, manager) in self.shared_worker_managers.values() {
+        for (_, manager, _) in self.shared_worker_managers.values() {
             if let Err(error) = manager.send(SharedWorkerManagerMessage::UpdateOwners {
                 fully_active: fully_active.clone(),
                 has_loading_document,
@@ -2819,6 +2831,7 @@ where
                     while let Some(task) = transfer_info.port_message_queue.pop_back() {
                         current_buffer.push_front(task);
                     }
+                    self.deliver_tasks(target_router_id, &current_buffer);
                     // Forward the buffered message-queue to complete the current transfer.
                     if let Some(ipc_sender) = self.message_port_routers.get(&target_router_id) {
                         if ipc_sender
@@ -2844,6 +2857,7 @@ where
                     }
                 },
                 _ => {
+                    self.forget_port(port_id);
                     warn!("Unexpected port transfer failed message received");
                     continue;
                 },
@@ -2903,6 +2917,7 @@ where
                     }
                 },
                 _ => {
+                    self.forget_port(port_id);
                     warn!("Unexpected complete port transfer message received");
                     continue;
                 },
@@ -2911,6 +2926,10 @@ where
         }
 
         if !response.is_empty() {
+            self.deliver_tasks(
+                router_id,
+                response.values().flat_map(|info| &info.port_message_queue),
+            );
             // Forward the buffered message-queue.
             if let Some(ipc_sender) = self.message_port_routers.get(&router_id) {
                 if ipc_sender
@@ -2927,6 +2946,14 @@ where
 
     #[servo_tracing::instrument(skip_all)]
     fn handle_reroute_messageport(&mut self, port_id: MessagePortId, task: PortMessageTask) {
+        if let Some(MessagePortInfo {
+            state:
+                TransferState::Managed(router_id) | TransferState::CompletionInProgress(router_id),
+            ..
+        }) = self.message_ports.get(&port_id)
+        {
+            self.deliver_tasks(*router_id, [&task]);
+        }
         let Some(info) = self.message_ports.get_mut(&port_id) else {
             return warn!(
                 "Constellation asked to re-route msg to unknown messageport {:?}",
@@ -3038,6 +3065,7 @@ where
         // and `port1` is the initiatorPort, `port2` is the otherPort.
         // We can immediately remove the initiator.
         let _ = self.message_ports.remove(&port1);
+        self.forget_port(port1);
 
         // Note: the none case is when otherPort sent this message
         // in response to completing its own local disentanglement.
@@ -3094,7 +3122,7 @@ where
 
         if is_empty {
             self.service_workers_pending_update.remove(&worker_id);
-            let Some(manager) = self.sw_managers.get(&origin) else {
+            let Some((_, manager, _)) = self.sw_managers.get(&origin) else {
                 error!("No service worker manager found for origin {:?}", origin);
                 return;
             };
@@ -3114,7 +3142,7 @@ where
     fn handle_serviceworker_algorithm(
         &mut self,
         pipeline_id: PipelineId,
-        algorithm: ServiceWorkerAlgorithm,
+        mut algorithm: ServiceWorkerAlgorithm,
     ) {
         let origin = match &algorithm {
             ServiceWorkerAlgorithm::StartRegister(job) => job.storage_key.clone(),
@@ -3128,19 +3156,28 @@ where
             .check_origin_against_pipeline(&pipeline_id, &origin)
             .is_err()
         {
-            return warn!(
+            warn!(
                 "Attempt to schedule a serviceworker job from an origin not matching the origin of the job."
             );
+            return refuse_script_message(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+                algorithm,
+            ));
         }
 
         // This match is equivalent to Entry.or_insert_with but allows for early return.
-        let sw_manager = match self.sw_managers.entry(origin.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
+        let (workers, sw_manager, script_sender) = match self.sw_managers.get(&origin) {
+            Some(manager) => manager.clone(),
+            None => {
                 let (own_sender, receiver) =
                     generic_channel::channel().expect("Failed to create IPC channel!");
 
                 let sw_loop = ScriptEventLoopId::new();
+                let script_sender = match self.add_worker_sender(sw_loop, origin.clone()) {
+                    Ok(script_sender) => script_sender,
+                    Err(error) => {
+                        return warn!("Failed to create service worker sender: {error}");
+                    },
+                };
                 self.public_resource_threads
                     .grant_event_loop(sw_loop, origin_registered_domain_name(&origin));
                 let sw_senders = SWManagerSenders {
@@ -3156,8 +3193,11 @@ where
                 if opts::get().multiprocess {
                     let (sender, receiver) = generic_channel::channel()
                         .expect("Failed to create lifeline channel for sw");
-                    let content =
-                        ServiceWorkerUnprivilegedContent::new(sw_senders, origin, Some(sender));
+                    let content = ServiceWorkerUnprivilegedContent::new(
+                        sw_senders,
+                        origin.clone(),
+                        Some(sender),
+                    );
 
                     if let Ok(process) = content.spawn_multiprocess() {
                         let crossbeam_receiver = receiver.route_preserving_errors();
@@ -3166,18 +3206,30 @@ where
                         return warn!("Failed to spawn process for SW manager.");
                     }
                 } else {
-                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
+                    let content =
+                        ServiceWorkerUnprivilegedContent::new(sw_senders, origin.clone(), None);
                     content.start::<SWF>();
                 }
                 #[cfg(not(feature = "multiprocess"))]
                 {
-                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
+                    let content =
+                        ServiceWorkerUnprivilegedContent::new(sw_senders, origin.clone(), None);
                     content.start::<SWF>();
                 }
 
-                entry.insert(own_sender)
+                let manager = (sw_loop, own_sender, script_sender);
+                self.sw_managers.insert(origin, manager.clone());
+                manager
             },
         };
+        self.add_worker_client(workers, pipeline_id, true);
+        if let ServiceWorkerAlgorithm::StartRegister(job) | ServiceWorkerAlgorithm::Unregister(job) =
+            &mut algorithm &&
+            let Some(things) = &mut job.scope_things
+        {
+            things.init.script_to_constellation_chan = script_sender;
+            things.init.pipeline_id = pipeline_id;
+        }
         if let Err(err) = sw_manager.send(ServiceWorkerMsg::HandleAlgorithm(algorithm)) {
             warn!("Failed to send algorithm to SW manager: {:?}", err);
         }
@@ -3265,7 +3317,7 @@ where
         }
         self.shutting_down = true;
 
-        for (_, manager) in self.shared_worker_managers.values() {
+        for (_, manager, _) in self.shared_worker_managers.values() {
             if let Err(error) = manager.send(SharedWorkerManagerMessage::Exit) {
                 warn!("Failed to stop SharedWorker manager: {error}");
             }
@@ -3466,7 +3518,7 @@ where
         }
 
         debug!("Exiting service worker manager thread.");
-        for (_, mgr) in self.sw_managers.drain() {
+        for (_, (_, mgr, _)) in self.sw_managers.drain() {
             if let Err(e) = mgr.send(ServiceWorkerMsg::Exit) {
                 warn!("Exit service worker manager failed ({})", e);
             }
@@ -3566,7 +3618,7 @@ where
                 pending.pipelines.remove(pipeline_id);
                 if pending.pipelines.is_empty() {
                     // message sw manager
-                    if let Some(manager) = self.sw_managers.get(&pending.origin) {
+                    if let Some((_, manager, _)) = self.sw_managers.get(&pending.origin) {
                         if manager
                             .send(ServiceWorkerMsg::FinishInstall(*worker_id))
                             .is_err()
@@ -3585,7 +3637,7 @@ where
 
     fn handle_pipeline_exited(&mut self, pipeline_id: PipelineId, exit_source: PipelineExitSource) {
         debug!("{}: Exited", pipeline_id);
-        for (_, manager) in self.shared_worker_managers.values() {
+        for (_, manager, _) in self.shared_worker_managers.values() {
             if let Err(error) = manager.send(SharedWorkerManagerMessage::RemoveOwner(pipeline_id)) {
                 warn!("Failed to remove SharedWorker owner: {error}");
             }
@@ -4204,7 +4256,6 @@ where
         };
 
         let browsing_context_size = browsing_context.viewport_details;
-        debug_assert_eq!(browsing_context_size, load_info.viewport_details);
 
         // Create the new pipeline, attached to the parent and push to pending changes
         self.new_pipeline(
@@ -4296,6 +4347,14 @@ where
             .get(&webview_id)
             .is_none_or(|webview| webview.hidden());
         let is_private = is_private || is_parent_private;
+        if !self.add_pipeline_home(
+            script_sender.id(),
+            new_pipeline_id,
+            webview_id,
+            browsing_context_id,
+        ) {
+            return;
+        }
         let pipeline = Pipeline::new_already_spawned(
             new_pipeline_id,
             browsing_context_id,
@@ -4308,7 +4367,6 @@ where
             document_site,
         );
 
-        assert!(!self.pipelines.contains_key(&new_pipeline_id));
         self.pipelines.insert(new_pipeline_id, pipeline);
 
         // Per <https://html.spec.whatwg.org/multipage/#initialize-the-navigable>
@@ -4413,6 +4471,15 @@ where
                 },
             };
         let new_pipeline_id = PipelineId::new();
+        if !self.add_pipeline_home(
+            script_sender.id(),
+            new_pipeline_id,
+            new_webview_id,
+            new_browsing_context_id,
+        ) {
+            let _ = response_sender.send(None);
+            return;
+        }
         let pipeline = Pipeline::new_already_spawned(
             new_pipeline_id,
             new_browsing_context_id,
@@ -4810,7 +4877,6 @@ where
         };
 
         if load_data.is_initial_about_blank {
-            assert_eq!(load_data.url.as_str(), "about:blank");
             // The initial about:blank is not a navigation; the embedder only
             // cares about a navigation that follows it.
             self.handle_allow_navigation_response(source_id, true);
@@ -4952,6 +5018,7 @@ where
             Some(parent_pipeline_id) => {
                 // Find the script thread for the pipeline containing the iframe
                 // and issue an iframe load through there.
+                self.note_relayed_navigation(browsing_context_id, &load_data);
                 let msg = ScriptThreadMessage::NavigateIframe(
                     parent_pipeline_id,
                     browsing_context_id,
@@ -5916,6 +5983,9 @@ where
             maybe_browsing_context = browsing_context
                 .parent_pipeline_id
                 .and_then(browsing_context_for_pipeline);
+        }
+        if let Some(target) = self.pipelines.get(&pipeline_id) {
+            self.deliver_message(target.event_loop.id(), &data);
         }
         let msg = ScriptThreadMessage::PostMessage {
             target: pipeline_id,
@@ -6882,6 +6952,7 @@ where
         browsing_context_id: BrowsingContextId,
     ) -> Option<BrowsingContext> {
         debug!("{}: Closing", browsing_context_id);
+        self.forget_relayed_navigations(browsing_context_id);
 
         self.close_browsing_context_children(
             webview_id,
@@ -7332,7 +7403,7 @@ where
             return;
         }
 
-        for (_, manager) in self.shared_worker_managers.values() {
+        for (_, manager, _) in self.shared_worker_managers.values() {
             if let Err(error) =
                 manager.send(SharedWorkerManagerMessage::SetNetworkOnlineState(online))
             {
@@ -7347,7 +7418,7 @@ where
             }
         }
 
-        for service_worker_manager in self.sw_managers.values() {
+        for (_, service_worker_manager, _) in self.sw_managers.values() {
             if let Err(error) =
                 service_worker_manager.send(ServiceWorkerMsg::SetNetworkOnlineState(online))
             {

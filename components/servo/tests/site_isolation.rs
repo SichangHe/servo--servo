@@ -49,6 +49,21 @@ const SCRIPT: &str = "
         e.source.postMessage({ result }, '*');
     });";
 
+/// For all kinds of workers: send back what arrives.
+const WORKER: &str = "
+    const reply = (port, e) => port.postMessage('echo ' + e.data, e.ports);
+    if (self.registration) {
+        onmessage = e => reply(e.source || e.ports[0], e);
+    } else {
+        onconnect = e => { const port = e.ports[0]; port.onmessage = m => reply(port, m); };
+        onmessage = e => {
+            for (const port of e.ports) port.onmessage = m => reply(port, m);
+            if (!e.ports.length) reply(self, e);
+        };
+        new BroadcastChannel('channel').onmessage = e => new BroadcastChannel('replies')
+            .postMessage('echo ' + e.data);
+    }";
+
 struct Delegate {
     rendering_context: Rc<dyn RenderingContext>,
     popups: RefCell<Vec<WebView>>,
@@ -87,6 +102,7 @@ impl Browser {
     /// - `/to/302/x.test/path`: a redirect to `x.test/path` with status 302, setting a cookie
     /// - `/bounce`: a redirect to `/bounce` of `b.test`, or of `a.test` if it is `b.test`
     /// - `/sandbox/`: a page with `Content-Security-Policy: sandbox allow-scripts`
+    /// - `/worker.js`: [`WORKER`]
     /// - else: a page without subresources
     fn new(split: bool, host: &str, path: &str) -> Self {
         Self::new_with(split, host, path, |builder, preferences| {
@@ -108,6 +124,9 @@ impl Browser {
             preferences.site_isolation_split_event_loops_by_top_level = split;
             customize(builder, preferences)
         });
+        if std::env::var_os("RUST_LOG").is_some() {
+            servo_test.servo().setup_logging();
+        }
 
         let ip = "127.0.0.1".parse().unwrap();
         replace_host_table(HashMap::from_iter(
@@ -157,6 +176,11 @@ impl Browser {
                     let target = absolute(&format!("{target}/bounce"));
                     headers.insert("location", target.parse().unwrap());
                     *response.status_mut() = "302".parse().unwrap();
+                    return;
+                }
+                if path == "/worker.js" {
+                    headers.insert("content-type", "text/javascript".parse().unwrap());
+                    *response.body_mut() = make_body(WORKER.as_bytes().to_vec());
                     return;
                 }
                 let mut text = String::new();
@@ -726,4 +750,302 @@ fn sandboxed_response_by_default() {
 #[test]
 fn sandboxed_response_when_split() {
     sandboxed_response(true);
+}
+
+/// What workers and ports do in the name of their documents still works, also between event
+/// loops.
+fn workers_and_ports(split: bool) {
+    let browser = Browser::new(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    browser.eval(
+        page,
+        "(() => {
+            window.replies = [];
+            window.listen = (name, target) => target.addEventListener('message', e =>
+                replies.push(name + ' ' + e.data));
+            new BroadcastChannel('replies').onmessage = e => replies.push('broadcast ' + e.data);
+
+            window.worker = new Worker('/worker.js');
+            listen('worker', worker);
+            window.shared = new SharedWorker('/worker.js');
+            listen('shared', shared.port);
+            shared.port.start();
+
+            // Ports to a dedicated and a shared worker, and to an event loop of another site.
+            window.toWorker = new MessageChannel();
+            listen('worker port', toWorker.port1);
+            window.toFrame = new MessageChannel();
+            listen('frame port', toFrame.port1);
+            toWorker.port1.start();
+            toFrame.port1.start();
+        })()",
+    );
+    browser.eval_in(
+        page,
+        "frames[0]",
+        "(() => {
+            addEventListener('message', e => {
+                if (e.data.port)
+                    e.data.port.onmessage = m => e.data.port.postMessage('echo ' + m.data);
+            });
+        })()",
+    );
+    browser.eval(
+        page,
+        "(() => {
+            worker.postMessage(1);
+            shared.port.postMessage(2);
+            worker.postMessage(0, [toWorker.port2]);
+            toWorker.port1.postMessage(3);
+            frames[0].postMessage({ port: toFrame.port2 }, '*', [toFrame.port2]);
+            toFrame.port1.postMessage(4);
+        })()",
+    );
+    let has = |reply: &str| browser.eval(page, &format!("replies.includes('{reply}')")) == "true";
+    for reply in [
+        "worker echo 1",
+        "shared echo 2",
+        "worker port echo 3",
+        "frame port echo 4",
+    ] {
+        browser.wait_for(reply, || has(reply));
+    }
+    // The workers run now, so they listen to the channel.
+    browser.eval(page, "new BroadcastChannel('channel').postMessage(5)");
+    browser.wait_for("broadcast", || {
+        browser.eval(page, "replies.filter(r => r == 'broadcast echo 5').length") == "2"
+    });
+    // Window proxies of another event loop.
+    assert_eq!(
+        browser.eval_in(page, "frames[0]", "parent.length + '' + top.length"),
+        "11"
+    );
+    // Session history is about documents, not event loops.
+    browser.eval(page, "history.pushState(1, '', '/pushed')");
+    browser.eval(page, "history.replaceState(2, '', '/replaced')");
+    assert_eq!(browser.eval(page, "history.state + history.length"), "4");
+    browser.eval(page, "history.back()");
+    browser.wait_for("back", || {
+        browser.eval(page, "location.pathname") == "/embed/b.test"
+    });
+    browser.finish();
+}
+
+#[test]
+fn workers_and_ports_by_default() {
+    workers_and_ports(false);
+}
+
+#[test]
+fn workers_and_ports_when_split() {
+    workers_and_ports(true);
+}
+
+/// The iframe of b.test behaves as if its event loop were compromised: it sends messages in the
+/// name of the a.test page around it.
+fn forged_messages(split: bool, kind: &str) {
+    let browser = Browser::new_with(
+        split,
+        "a.test",
+        "/embed/b.test",
+        |builder, mut preferences| {
+            preferences.dom_testbinding_enabled = true;
+            builder.preferences(preferences)
+        },
+    );
+    let page = &browser.webview;
+    let forge = |id: &str, host: &str, as_victim: bool| {
+        let url = format!("http://{host}:{}/forged", browser.port);
+        browser.eval_in(
+            page,
+            "frames[0]",
+            &format!(
+                "new TestBinding().forgeConstellationMessages('{kind}', '{id}', '{url}', \
+                 {as_victim})"
+            ),
+        );
+    };
+    browser.eval(
+        page,
+        "(() => {
+            window.received = [];
+            addEventListener('message', e => {
+                if (typeof e.data == 'number') received.push(e.data);
+            });
+            const broadcast = new BroadcastChannel('channel');
+            broadcast.onmessage = e => received.push('broadcast ' + e.data);
+            window.worker = new Worker('/worker.js');
+            window.channel = new MessageChannel();
+            channel.port1.onmessage = e => received.push(e.data);
+            worker.postMessage(0, [channel.port2]);
+            channel.port1.postMessage('before');
+        })()",
+    );
+    browser.wait_for("port", || {
+        browser.eval(page, "received.join()") == "echo before"
+    });
+    browser.requests();
+
+    let victim = browser.eval(page, "new TestBinding().pipelineId");
+    let frame = browser.eval_in(page, "frames[0]", "new TestBinding().pipelineId");
+    assert_ne!(victim, frame);
+    let url = page.url();
+    let length = browser.eval(page, "history.length");
+    for as_victim in [true, false] {
+        forge(&victim, "a.test", as_victim);
+    }
+
+    // The page has no part in a new navigation, did not get a message, and works as before.
+    browser.eval(page, "channel.port1.postMessage('after')");
+    browser.wait_for("port", || {
+        browser
+            .eval(page, "received.join()")
+            .ends_with("echo after")
+    });
+    assert_eq!(
+        browser.eval(page, "received.join()"),
+        "echo before,echo after"
+    );
+    assert_eq!(page.url(), url);
+    assert_eq!(browser.eval(page, "history.length"), length);
+    assert_eq!(browser.eval_in(page, "frames[0]", "parent.length"), "1");
+    assert_eq!(browser.requests(), Vec::<String>::new());
+
+    // The same messages do have an effect if they name the sender's own pipeline.
+    match kind {
+        "post" => {
+            forge(&frame, "b.test", false);
+            browser.wait_for("own message", || {
+                browser.eval(page, "received.slice(2).join()") == "1,2"
+            });
+        },
+        "navigate" => {
+            let navigate = "new TestBinding().forgeConstellationMessages('navigate', \
+                            new TestBinding().pipelineId, location.origin + '/own', false)";
+            browser.eval_in(page, "frames[0]", navigate);
+            browser.wait_for("own navigation", || {
+                !browser.requests.lock().unwrap().is_empty()
+            });
+            assert_eq!(browser.requests(), ["GET b.test/own []"]);
+        },
+        _ => {},
+    }
+    browser.finish();
+}
+
+#[test]
+fn forged_navigations_are_refused() {
+    forged_messages(false, "navigate");
+}
+
+#[test]
+fn forged_navigations_are_refused_when_split() {
+    forged_messages(true, "navigate");
+}
+
+#[test]
+fn forged_document_state_is_refused() {
+    forged_messages(false, "state");
+}
+
+#[test]
+fn forged_document_state_is_refused_when_split() {
+    forged_messages(true, "state");
+}
+
+#[test]
+fn forged_exits_are_refused() {
+    forged_messages(false, "exit");
+}
+
+#[test]
+fn forged_exits_are_refused_when_split() {
+    forged_messages(true, "exit");
+}
+
+#[test]
+fn forged_posts_are_refused() {
+    forged_messages(false, "post");
+}
+
+#[test]
+fn forged_posts_are_refused_when_split() {
+    forged_messages(true, "post");
+}
+
+#[test]
+fn forged_port_messages_are_refused() {
+    forged_messages(false, "ports");
+}
+
+#[test]
+fn forged_port_messages_are_refused_when_split() {
+    forged_messages(true, "ports");
+}
+
+/// The iframe of another site navigates itself: the constellation passes that on to the event
+/// loop of the parent, which then asks for it in the name of the iframe's document.
+fn iframe_navigates_itself(split: bool) {
+    let browser = Browser::new(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    browser.requests();
+    browser.eval_in(page, "frames[0]", "(location.href = '/next', 1)");
+    browser.wait_for("navigation", || {
+        !browser.requests.lock().unwrap().is_empty()
+    });
+    assert_eq!(browser.requests(), ["GET b.test/next []"]);
+    browser.wait_for("next page", || {
+        browser.eval(
+            page,
+            "(frames[0].postMessage({ run: 'location.pathname' }, '*'), result)",
+        ) == "/next"
+    });
+    browser.finish();
+}
+
+#[test]
+fn iframe_navigates_itself_by_default() {
+    iframe_navigates_itself(false);
+}
+
+#[test]
+fn iframe_navigates_itself_when_split() {
+    iframe_navigates_itself(true);
+}
+
+/// Service workers have their own sender, too. They need a trustworthy origin.
+#[test]
+fn service_worker_messages() {
+    let browser = Browser::new_with(true, "127.0.0.1", "/", |builder, mut preferences| {
+        preferences.dom_serviceworker_enabled = true;
+        // This is how scripts get a storage key.
+        preferences.dom_indexeddb_enabled = true;
+        builder.preferences(preferences)
+    });
+    let page = &browser.webview;
+    browser.eval(
+        page,
+        "(() => {
+            window.replies = [];
+            navigator.serviceWorker.onmessage = e => {
+                replies.push(e.data);
+                for (const port of e.ports) port.postMessage('through returned port');
+            };
+            window.channel = new MessageChannel();
+            channel.port1.onmessage = e => replies.push(e.data);
+            navigator.serviceWorker.register('/worker.js').then(registration => {
+                const worker = registration.installing || registration.waiting
+                    || registration.active;
+                worker.postMessage('hello', [channel.port2]);
+            }, error => replies.push(String(error)));
+        })()",
+    );
+    browser.wait_for("service worker", || {
+        browser.eval(page, "replies.length") == "2"
+    });
+    assert_eq!(
+        browser.eval(page, "replies.join()"),
+        "echo hello,through returned port"
+    );
+    browser.finish();
 }

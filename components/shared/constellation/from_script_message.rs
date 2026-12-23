@@ -40,7 +40,7 @@ use servo_base::Epoch;
 use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSender, SendResult};
 use servo_base::id::{
     BroadcastChannelRouterId, BrowsingContextId, HistoryStateId, MessagePortId,
-    MessagePortRouterId, PipelineId, ScriptEventLoopId, ServiceWorkerId,
+    MessagePortRouterId, PipelineId, PipelineNamespaceId, ScriptEventLoopId, ServiceWorkerId,
     ServiceWorkerRegistrationId, WebViewId, WorkerId,
 };
 use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
@@ -60,8 +60,11 @@ use crate::{
     SharedWorkerConnect, WindowSizeType,
 };
 
+/// Made by the constellation, one for each script event loop (which its dedicated workers and
+/// worklets share) and for the shared or service workers of one origin. It tells the
+/// constellation who sent a message, so the ids sent with it are only claims.
 pub type ScriptToConstellationSender =
-    GenericSender<(WebViewId, PipelineId, ScriptToConstellationMessage)>;
+    GenericCallback<(WebViewId, PipelineId, ScriptToConstellationMessage)>;
 
 /// A Script to Constellation channel.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -724,6 +727,8 @@ pub enum ScriptToConstellationMessage {
         /* The ids, and buffers, of ports whose transfer failed */
         FxHashMap<MessagePortId, PortTransferInfo>,
     ),
+    /// Get a namespace for the ids that a new worker thread makes up.
+    RequestPipelineNamespace(GenericSender<PipelineNamespaceId>),
     /// A new message-port was created or transferred, with corresponding control-sender.
     NewMessagePort(MessagePortRouterId, MessagePortId),
     /// A global has started managing message-ports
