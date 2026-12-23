@@ -67,7 +67,7 @@ use crate::filemanager_thread::FileManager;
 use crate::hsts::{self, HstsList};
 use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
-use crate::partition::PartitionGroup;
+use crate::partition::{BASE_COOKIE_JAR, PartitionGroup, load_base_cookies};
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
 use crate::websocket_loader::create_handshake_request;
@@ -214,8 +214,7 @@ fn create_http_states(
         servo_base::read_json_from_file(&storage_directory, "auth_cache.json").unwrap_or_default();
     let hsts_list =
         servo_base::read_json_from_file(&storage_directory, "hsts_list.json").unwrap_or_default();
-    let cookie_jar = servo_base::read_json_from_file(&storage_directory, "cookie_jar.json")
-        .unwrap_or_else(|_| CookieStorage::new(150));
+    let cookie_jar = load_base_cookies(&storage_directory);
 
     let override_manager = CertificateErrorOverrideManager::new();
     let http_state = HttpState {
@@ -360,7 +359,7 @@ impl ResourceChannelManager {
                                     }
                                 },
                                 msg => match group.trusted(msg) {
-                                    Some(msg) => (msg, group.base.clone()),
+                                    Some(admitted) => admitted,
                                     None => continue,
                                 },
                             };
@@ -750,7 +749,7 @@ impl ResourceChannelManager {
                     "auth_cache.json",
                 );
                 let jar = http_state.cookie_jar.read();
-                servo_base::write_json_to_file(&*jar, &self.storage_directory, "cookie_jar.json");
+                servo_base::write_json_to_file(&*jar, &self.storage_directory, BASE_COOKIE_JAR);
                 let hsts = http_state.hsts_list.read();
                 servo_base::write_json_to_file(&*hsts, &self.storage_directory, "hsts_list.json");
 

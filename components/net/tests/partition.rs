@@ -20,10 +20,13 @@ use servo_base::id::TEST_PIPELINE_ID;
 use cookie::Cookie;
 use hyper_serde::Serde;
 use net::connector::CACertificates;
+use net::cookie::ServoCookie;
+use net::cookie_storage::CookieStorage;
 use net::partition::{PartitionKey, file_stem, script_may_send};
 use net::protocols::ProtocolRegistry;
 use net::resource_thread::new_core_resource_thread;
-use net_traits::{CookieSource, CoreResourceMsg, ResourceThreads};
+use net_traits::pub_domains::registered_domain_name;
+use net_traits::{CookieOperationId, CookieSource, CoreResourceMsg, ResourceThreads};
 use profile_traits::mem::ProfilerChan as MemProfilerChan;
 use profile_traits::time::ProfilerChan;
 use servo_base::generic_channel::{self, GenericSender};
@@ -392,6 +395,115 @@ fn clearing_after_a_restart_covers_partitions_on_disk() {
     let base = start(&dir);
     base.clear_cache();
     assert_eq!(files(&partitions), Vec::<String>::new());
+}
+
+/// A new event loop with a document of `site` under `top`.
+fn page(base: &ResourceThreads, top: &str, site: &str) -> ResourceThreads {
+    let scope = ScriptEventLoopId::new();
+    base.grant_partition(scope, host(top), host(site));
+    base.scoped_to(scope)
+}
+
+/// A cookie that the embedder sets reaches pages of its site in their own tab, now and after a
+/// restart, but not the site's frames in other pages.
+#[test]
+fn cookies_of_the_embedder_reach_pages() {
+    let dir = TempDir::new().unwrap();
+    let url = ServoUrl::parse("http://www.a.test/").unwrap();
+    let base = start(&dir);
+    let tab = page(&base, "a.test", "a.test");
+    let cookie = |name: &str| {
+        Cookie::build((name.to_owned(), "1"))
+            .max_age(cookie::time::Duration::days(1))
+            .build()
+    };
+    base.set_cookie_for_url_sync(url.clone(), cookie("sync"), CookieSource::HTTP);
+    let id = CookieOperationId(1);
+    base.set_cookie_for_url_async(id, url.clone(), cookie("async"), CookieSource::HTTP);
+    base.set_cookie_for_url(url.clone(), cookie("silent"), CookieSource::HTTP);
+
+    let all = Some(Some("sync=1; async=1; silent=1".to_owned()));
+    assert_eq!(get(&tab, &url), all);
+    assert_eq!(get(&page(&base, "b.test", "a.test"), &url), Some(None));
+    let names = |base: &ResourceThreads| {
+        let cookies = base.cookies_for_url(url.clone(), CookieSource::HTTP);
+        let names = cookies.iter().map(|cookie| cookie.name().to_owned());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(names(&base), ["sync", "async", "silent"]);
+    exit(&base);
+
+    let base = start(&dir);
+    // Also before a page of the site is open.
+    assert_eq!(names(&base), ["sync", "async", "silent"]);
+    assert_eq!(get(&page(&base, "a.test", "a.test"), &url), all);
+    assert_eq!(get(&page(&base, "b.test", "a.test"), &url), Some(None));
+}
+
+/// The cookies of a profile from before partitioning go to the first-party partitions, once.
+#[test]
+fn old_cookies_move_to_first_party_partitions() {
+    let dir = TempDir::new().unwrap();
+    let old_file = dir.path().join("cookie_jar.json");
+    let write_old = |cookies: &[(&str, &str)]| {
+        let mut jar = CookieStorage::new(150);
+        for (url, cookie) in cookies {
+            let url = ServoUrl::parse(url).unwrap();
+            let cookie = ServoCookie::from_cookie_string(cookie, &url, CookieSource::HTTP);
+            jar.push(cookie.unwrap(), &url, CookieSource::HTTP);
+        }
+        servo_base::write_json_to_file(&jar, dir.path(), "cookie_jar.json");
+    };
+    let read = |base: &ResourceThreads, top: &str, url: &str| {
+        let url = ServoUrl::parse(url).unwrap();
+        let site = registered_domain_name(&url);
+        let scope = ScriptEventLoopId::new();
+        let top = if top.is_empty() {
+            site.clone()
+        } else {
+            host(top)
+        };
+        base.grant_partition(scope, top, site);
+        get(&base.scoped_to(scope), &url).expect("refused")
+    };
+    let some = |cookies: &str| Some(cookies.to_owned());
+
+    // One partition has a newer version of a cookie already.
+    let base = start(&dir);
+    let url_a = ServoUrl::parse("http://www.a.test/").unwrap();
+    set(&page(&base, "a.test", "a.test"), &url_a, "login=new");
+    exit(&base);
+    write_old(&[
+        ("http://www.a.test/", "login=old; max-age=1000"),
+        ("http://www.a.test/", "theme=dark; domain=a.test"),
+        ("http://b.test/", "login=b; max-age=1000"),
+        ("http://127.0.0.1/", "login=v4"),
+        ("http://[::1]/", "login=v6"),
+    ]);
+
+    // The first start moves them, also if nobody shuts down, and the others find them.
+    for last in [false, false, true] {
+        let base = start(&dir);
+        let cookies = read(&base, "", "http://www.a.test/").unwrap();
+        assert!(cookies.contains("login=new") && cookies.contains("theme=dark"));
+        assert!(!cookies.contains("old"));
+        assert_eq!(read(&base, "", "http://a.test/"), some("theme=dark"));
+        assert_eq!(read(&base, "", "http://b.test/"), some("login=b"));
+        assert_eq!(read(&base, "", "http://127.0.0.1/"), some("login=v4"));
+        assert_eq!(read(&base, "", "http://[::1]/"), some("login=v6"));
+        // They were not made for frames in other pages.
+        assert_eq!(read(&base, "b.test", "http://www.a.test/"), None);
+        assert!(!old_file.exists());
+        if last {
+            base.clear_cookies();
+        }
+        exit(&base);
+        assert!(!old_file.exists());
+    }
+    // Nothing comes back.
+    let base = start(&dir);
+    assert_eq!(read(&base, "", "http://www.a.test/"), None);
+    assert_eq!(read(&base, "", "http://b.test/"), None);
 }
 
 /// The HSTS list and HTTP logins of a partition outlive a restart, and stay in the partition.

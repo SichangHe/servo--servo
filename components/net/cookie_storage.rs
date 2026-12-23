@@ -166,6 +166,27 @@ impl CookieStorage {
         }
     }
 
+    /// Take out all cookies, by the registered domain (or IP address) that they are for.
+    pub(crate) fn take_sites(&mut self) -> HashMap<String, Vec<ServoCookie>> {
+        std::mem::take(&mut self.cookies_map)
+    }
+
+    /// Add the cookies of one site that this storage has no newer version of, as far as there is
+    /// space.
+    pub(crate) fn add_missing(&mut self, site: String, cookies: Vec<ServoCookie>) {
+        let known = self.cookies_map.entry(site).or_default();
+        for cookie in cookies {
+            let is_known = known.iter().any(|other| {
+                other.cookie.name() == cookie.cookie.name() &&
+                    other.cookie.domain() == cookie.cookie.domain() &&
+                    other.cookie.path() == cookie.cookie.path()
+            });
+            if !is_known && !is_cookie_expired(&cookie) && known.len() < self.max_per_host {
+                known.push(cookie);
+            }
+        }
+    }
+
     pub fn delete_cookies_for_sites(&mut self, sites: &Vec<String>) {
         // Note: We assume the number of sites is smaller than the number of
         // entries in the cookies map. If this assumption stops holding in

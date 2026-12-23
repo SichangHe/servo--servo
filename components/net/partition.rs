@@ -11,14 +11,19 @@
 //! (listing or clearing everything, exiting, embedder operations, ...) are refused, and so are
 //! those that act for an origin or ask for a response that the grant does not cover: what a
 //! message claims is reduced to [`NetClaim`]s, which the verified `isolation_core` decides on.
-//! Messages on the unscoped sender (constellation, embedder, tests) use the base state and the
-//! clear/list operations among them also cover every partition.
+//! Messages on the unscoped sender (constellation, embedder, tests) use the base state, except that
+//! they set cookies in the first-party partition of the URL. The clear/list operations among them
+//! also cover every partition.
 
-use std::path::PathBuf;
+use std::io;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cookie::Cookie;
 use http::HeaderMap;
 use http::header::{COOKIE, HOST, ORIGIN};
+use hyper_serde::Serde;
 use isolation_core::{FetchClaim, NetClaim, NetGrants, NetRequest, Route};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::filemanager_thread::{FileManagerThreadMsg, may_accept_paths_from_scripts};
@@ -26,11 +31,12 @@ use net_traits::pub_domains::{origin_registered_domain_name, registered_domain_n
 use net_traits::request::{Origin, RedirectMode, RequestBuilder, RequestClient, RequestMode};
 use net_traits::response::ResponseInit;
 use net_traits::{
-    CoreResourceMsg, FetchChannels, FetchResponseMsg, NetworkError, ResourceFetchTiming,
-    SiteDescriptor, WebSocketNetworkEvent,
+    CookieSource, CoreResourceMsg, FetchChannels, FetchResponseMsg, NetworkError,
+    ResourceFetchTiming, SiteDescriptor, WebSocketNetworkEvent,
 };
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use servo_base::id::ScriptEventLoopId;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
@@ -327,6 +333,8 @@ fn refuse(msg: CoreResourceMsg) {
     }
 }
 
+const COOKIES_PER_SITE: usize = 150;
+
 /// What the storage directory has for a partition: see [`partition_file`].
 const COOKIE_JAR: &str = "cookie_jar_site_";
 const HSTS_LIST: &str = "hsts_list_site_";
@@ -336,8 +344,69 @@ fn partition_file(prefix: &str, stem: &str) -> String {
     format!("{prefix}{stem}.json")
 }
 
+/// Where all cookies were before partitioning.
+const OLD_COOKIE_JAR: &str = "cookie_jar.json";
+/// The cookies of no partition: see [`load_base_cookies`].
+pub(crate) const BASE_COOKIE_JAR: &str = "cookie_jar_base.json";
+
+/// Replace a file at once, so that a crash leaves either the old or the new one.
+fn replace_json_file<T: Serialize>(data: &T, directory: &Path, name: &str) -> io::Result<()> {
+    let temporary = directory.join(format!("{name}.new"));
+    std::fs::write(&temporary, serde_json::to_vec_pretty(data)?)?;
+    std::fs::rename(temporary, directory.join(name))
+}
+
+/// The cookies that are in no partition: those of URLs without a site that can be kept.
+///
+/// Pages only read partitions. So if there is a cookie file from before partitioning, first move
+/// each of its cookies to the first-party partition of its site, for users to stay logged in. A
+/// partition's own version of a cookie is newer. This happens once: the file is gone afterwards.
+/// If it fails, the file stays for the next time.
+pub(crate) fn load_base_cookies(directory: &Path) -> CookieStorage {
+    let load = |name: &str| {
+        let path = directory.join(name);
+        let jar = path
+            .exists()
+            .then(|| servo_base::read_json_from_file(directory, name).ok());
+        jar.flatten()
+    };
+    let new = || CookieStorage::new(COOKIES_PER_SITE);
+    let mut base: CookieStorage = load(BASE_COOKIE_JAR).unwrap_or_else(new);
+    let Some(mut old): Option<CookieStorage> = load(OLD_COOKIE_JAR) else {
+        return base;
+    };
+
+    let mut migrate = || -> io::Result<()> {
+        old.remove_all_expired_cookies();
+        for (site, cookies) in old.take_sites() {
+            let host = Host::Domain(site.clone());
+            // Like the host of a URL, this is an IP address if it looks like one.
+            let host = site.parse().map_or(host, |address| match address {
+                IpAddr::V4(address) => Host::Ipv4(address),
+                IpAddr::V6(address) => Host::Ipv6(address),
+            });
+            let stem = file_stem(&PartitionKey::Site(host.clone(), host));
+            let Some(stem) = stem.filter(|_| !site.is_empty()) else {
+                base.add_missing(site, cookies);
+                continue;
+            };
+            let name = partition_file(COOKIE_JAR, &stem);
+            let mut jar = load(&name).unwrap_or_else(new);
+            jar.add_missing(site, cookies);
+            replace_json_file(&jar, directory, &name)?;
+        }
+        replace_json_file(&base, directory, BASE_COOKIE_JAR)?;
+        std::fs::remove_file(directory.join(OLD_COOKIE_JAR))
+    };
+    if let Err(error) = migrate() {
+        log::error!("Could not move all cookies to their partitions: {error}");
+    }
+    base
+}
+
 pub struct PartitionGroup {
-    /// State of the unscoped sender; also the persisted state from before partitioning.
+    /// State of the unscoped sender; also the persisted state from before partitioning, except
+    /// for the cookies: see [`load_base_cookies`].
     pub base: Arc<HttpState>,
     private: bool,
     /// Partition of each event loop (verified in `isolation_core`).
@@ -524,7 +593,7 @@ impl PartitionGroup {
     fn new_state(&self, key: &PartitionKey) -> HttpState {
         let cookie_jar = self
             .load(COOKIE_JAR, key)
-            .unwrap_or_else(|| CookieStorage::new(150));
+            .unwrap_or_else(|| CookieStorage::new(COOKIES_PER_SITE));
         let hsts_list = self
             .load(HSTS_LIST, key)
             .unwrap_or_else(|| self.base.hsts_list.read().clone());
@@ -577,10 +646,52 @@ impl PartitionGroup {
         }
     }
 
+    /// The state that a page of `url` in its own tab uses; the base state if `url` has no site.
+    fn first_party_state(&mut self, url: &ServoUrl) -> Arc<HttpState> {
+        match registered_domain_name(url) {
+            Some(site) => self.state_for(PartitionKey::Site(site.clone(), site)),
+            None => self.base.clone(),
+        }
+    }
+
+    /// The cookies for `url` in all partitions, the first-party one first.
+    fn cookies_of_all_partitions(
+        &self,
+        url: &ServoUrl,
+        source: CookieSource,
+    ) -> Vec<Cookie<'static>> {
+        let mut cookies = Vec::new();
+        let mut add_cookies = |jar: &mut CookieStorage| {
+            jar.remove_expired_cookies_for_url(url);
+            cookies.extend(jar.cookies_data_for_url(url, source));
+        };
+        let first_party =
+            registered_domain_name(url).map(|site| PartitionKey::Site(site.clone(), site));
+        let (first, others): (Vec<_>, Vec<_>) = self
+            .states
+            .iter()
+            .partition(|(key, _)| Some(*key) == first_party.as_ref());
+        let states = first.into_iter().chain(others).map(|(_, state)| state);
+        for state in states.chain([&self.base]) {
+            add_cookies(&mut state.cookie_jar.write());
+        }
+        self.unloaded_cookie_jars().iter_mut().for_each(add_cookies);
+        cookies
+    }
+
     /// Unscoped (trusted) messages: effects on all partitions. Returns the message when the
-    /// caller should still process it on the base state.
-    pub fn trusted(&mut self, msg: CoreResourceMsg) -> Option<CoreResourceMsg> {
+    /// caller should still process it, and the state to do so on: the base state, unless the
+    /// message is about one partition.
+    pub fn trusted(&mut self, msg: CoreResourceMsg) -> Option<(CoreResourceMsg, Arc<HttpState>)> {
         match &msg {
+            // Pages do not read the base state.
+            CoreResourceMsg::SetCookieForUrl(url, ..) |
+            CoreResourceMsg::SetCookiesForUrl(url, ..) |
+            CoreResourceMsg::SetCookieForUrlAsync(_, url, ..) |
+            CoreResourceMsg::EmbedderSetCookieForUrl(_, url, ..) => {
+                let state = self.first_party_state(url);
+                return Some((msg, state));
+            },
             CoreResourceMsg::GrantEventLoop {
                 event_loop,
                 top_site,
@@ -650,16 +761,13 @@ impl PartitionGroup {
                 sender.send_or_ignore(all);
                 return None;
             },
+            CoreResourceMsg::GetCookiesForUrl(url, sender, source) => {
+                let cookies = self.cookies_of_all_partitions(url, *source);
+                sender.send_or_ignore(cookies.into_iter().map(Serde).collect());
+                return None;
+            },
             CoreResourceMsg::EmbedderGetCookiesForUrl(operation_id, url, source) => {
-                let mut cookies = Vec::new();
-                let mut add_cookies = |jar: &mut CookieStorage| {
-                    jar.remove_expired_cookies_for_url(url);
-                    cookies.extend(jar.cookies_data_for_url(url, *source));
-                };
-                for s in std::iter::once(&self.base).chain(self.states.values()) {
-                    add_cookies(&mut s.cookie_jar.write());
-                }
-                self.unloaded_cookie_jars().iter_mut().for_each(add_cookies);
+                let cookies = self.cookies_of_all_partitions(url, *source);
                 self.base.embedder_proxy.send(
                     NetToEmbedderMsg::EmbedderCookieOperationResponseWithCookies(
                         *operation_id,
@@ -671,6 +779,6 @@ impl PartitionGroup {
             CoreResourceMsg::Exit(_) => self.persist(),
             _ => {},
         }
-        Some(msg)
+        Some((msg, self.base.clone()))
     }
 }
