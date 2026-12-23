@@ -34,7 +34,6 @@ profile_traits = { workspace = true }
 raw-window-handle = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
-serde_bytes = { workspace = true }
 servo-base = { workspace = true }
 servo-geometry = { workspace = true }
 servo-tracing = { workspace = true }

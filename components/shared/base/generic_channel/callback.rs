@@ -173,7 +173,8 @@ where
             let receiver = GenericReceiver(GenericReceiverVariants::Ipc(receiver));
             Ok((generic_callback, receiver))
         } else {
-            let (sender, receiver) = crossbeam_channel::bounded(1);
+            // Unbounded, so that whoever calls back never waits for the receiver.
+            let (sender, receiver) = crossbeam_channel::unbounded();
             let callback = Arc::new(Mutex::new(move |msg| {
                 if sender.send(msg).is_err() {
                     log::error!("Error in callback");
@@ -389,5 +390,24 @@ mod single_process_callback_test {
             assert!(callback.send(42).is_ok());
         });
         assert_eq!(receiver.recv().unwrap(), 42);
+    }
+
+    /// Neither a receiver that does not read nor one that is gone holds up who calls back.
+    #[test]
+    fn generic_callback_blocking_with_silent_receiver() {
+        let (callback, receiver) = GenericCallback::new_blocking().unwrap();
+        let (done, is_done) = crossbeam_channel::unbounded();
+        std::thread::spawn(move || {
+            for number in 0..10 {
+                let _ = callback.send(number);
+            }
+            let _ = done.send(callback);
+        });
+        let callback = is_done
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("The callback waits for its receiver");
+        assert_eq!(receiver.recv().unwrap(), 0);
+        drop(receiver);
+        let _ = callback.send(10);
     }
 }

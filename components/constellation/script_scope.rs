@@ -154,12 +154,11 @@ impl Owned {
             PaintMessage::ScrollNodeByDelta(webview, pipeline, _, scroll_id) => {
                 self.pipeline_in(*webview, (*pipeline).into()) && scroll_id.1 == *pipeline
             },
-            // `Paint` compares the pipeline with the one in the display list.
             PaintMessage::SendDisplayList {
                 webview_id,
-                pipeline_id,
+                display_list_info,
                 ..
-            } |
+            } => self.pipeline_in(*webview_id, display_list_info.pipeline_id.into()),
             PaintMessage::UpdateEpoch {
                 webview_id,
                 pipeline_id,

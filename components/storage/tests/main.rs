@@ -4,6 +4,7 @@
 
 mod cache_storage;
 mod client_storage;
+mod gone_receivers;
 mod partition;
 mod storage_thread;
 mod webstorage;

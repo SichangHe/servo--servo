@@ -32,7 +32,7 @@ use profile_traits::time_profile;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::{GenericReceiver, GenericSharedMemory};
+use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::{PainterId, PipelineId, WebViewId};
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 use servo_config::{opts, pref};
@@ -48,12 +48,12 @@ use webrender_api::units::{
     DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
 };
 use webrender_api::{
-    self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
-    DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceFlags,
-    FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
-    ImageData, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
-    PropertyBindingKey, PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset,
-    SpaceAndClipInfo, SpatialId, TransformStyle,
+    self, BuiltDisplayListDescriptor, ColorF, DirtyRect, DocumentId, DynamicProperties,
+    Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceFlags, FontInstanceKey,
+    FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation, ImageData, ImageKey,
+    NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding, PropertyBindingKey,
+    PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset, SpaceAndClipInfo,
+    SpatialId, TransformStyle,
 };
 use wr_malloc_size_of::MallocSizeOfOps;
 
@@ -1028,32 +1028,11 @@ impl Painter {
     pub(crate) fn handle_new_display_list(
         &mut self,
         webview_id: WebViewId,
-        pipeline_id: PipelineId,
         display_list_descriptor: BuiltDisplayListDescriptor,
-        display_list_info_receiver: GenericReceiver<PaintDisplayListInfo>,
-        display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
+        display_list_info: PaintDisplayListInfo,
+        display_list_data: SerializableDisplayListPayload,
     ) {
-        let Ok(display_list_info) = display_list_info_receiver.recv() else {
-            return log::error!("Could not receive display list info");
-        };
-        // The sender may only be allowed to paint the one that it announced.
-        if pipeline_id != display_list_info.pipeline_id.into() {
-            return log::error!("Refused a display list of another pipeline than {pipeline_id}");
-        }
-        let Ok(display_list_data) = display_list_data_receiver.recv() else {
-            return log::error!("Could not receive display list data");
-        };
-
-        let items_data = display_list_data.items_data;
-        let spatial_tree = display_list_data.spatial_tree;
-
-        let built_display_list = BuiltDisplayList::from_data(
-            DisplayListPayload {
-                items_data,
-                spatial_tree,
-            },
-            display_list_descriptor,
-        );
+        let built_display_list = display_list_data.into_display_list(display_list_descriptor);
         let _span = profile_traits::trace_span!("PaintMessage::SendDisplayList").entered();
         let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
             return warn!("Could not find WebView for incoming display list");
