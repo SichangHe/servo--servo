@@ -5,8 +5,10 @@
 use std::rc::Rc;
 
 use embedder_traits::{AnimationState, FocusSequenceNumber};
+use isolation_core::DocumentSite;
 use layout_api::ScriptThreadFactory;
 use log::{debug, error, warn};
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use paint_api::{CompositionPipeline, PaintMessage, PaintProxy};
 use rustc_hash::FxHashSet;
 use script_traits::{
@@ -14,8 +16,10 @@ use script_traits::{
 };
 use servo_base::generic_channel::SendError;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
-use servo_constellation_traits::{LoadData, ServiceWorkerManagerFactory};
-use servo_url::ServoUrl;
+use servo_constellation_traits::{
+    LoadData, NavigationKey, ServiceWorkerManagerFactory, TargetSnapshotParams,
+};
+use servo_url::{Host, ServoUrl};
 
 use crate::Constellation;
 use crate::event_loop::EventLoop;
@@ -83,6 +87,23 @@ pub struct Pipeline {
     /// no active document, the [`Pipeline`] will never be unthrottled. Throttled pipelines do
     /// not update animations and their timers are slowed.
     has_active_document: bool,
+
+    /// The site that the channels of this pipeline were granted, and which URLs its event
+    /// loop may claim.
+    pub(crate) document_site: DocumentSite<Host>,
+
+    /// What it takes to move the navigation that created this pipeline to another one. `None`
+    /// if script created the pipeline itself.
+    pub(crate) navigation: Option<PipelineNavigation>,
+}
+
+/// See [`Pipeline::navigation`]. Kept here, so that an event loop cannot change it.
+pub(crate) struct PipelineNavigation {
+    pub(crate) key: NavigationKey,
+    /// The URLs requested before this pipeline was created, or else its first one.
+    pub(crate) url_list: Vec<UrlWithBlobClaim>,
+    pub(crate) target_snapshot_params: TargetSnapshotParams,
+    pub(crate) frame_name: Option<String>,
 }
 
 impl Pipeline {
@@ -92,24 +113,43 @@ impl Pipeline {
         event_loop: Rc<EventLoop>,
         constellation: &Constellation<STF, SWF>,
         webview_hidden: bool,
+        document_site: DocumentSite<Host>,
     ) -> Result<Self, SendError> {
-        if let Err(error) = event_loop.send(ScriptThreadMessage::SpawnPipeline(
-            new_pipeline_info.clone(),
-        )) {
+        let id = new_pipeline_info.new_pipeline_id;
+        let browsing_context_id = new_pipeline_info.browsing_context_id;
+        let webview_id = new_pipeline_info.webview_state.id;
+        let opener = new_pipeline_info.opener;
+        let load_data = new_pipeline_info.load_data.clone();
+        let navigation = PipelineNavigation {
+            key: new_pipeline_info.navigation_key,
+            url_list: match &new_pipeline_info.continued_navigation {
+                Some(navigation) => navigation.url_list.clone(),
+                None => vec![UrlWithBlobClaim::from_url_without_having_claimed_blob(
+                    load_data.url.clone(),
+                )],
+            },
+            target_snapshot_params: new_pipeline_info.target_snapshot_params,
+            frame_name: new_pipeline_info.frame_name.clone(),
+        };
+
+        if let Err(error) = event_loop.send(ScriptThreadMessage::SpawnPipeline(new_pipeline_info)) {
             error!("Could not spawn Pipeline in EventLoop: {error}");
             return Err(error);
         }
 
-        Ok(Self::new_already_spawned(
-            new_pipeline_info.new_pipeline_id,
-            new_pipeline_info.browsing_context_id,
-            new_pipeline_info.webview_state.id,
-            new_pipeline_info.opener,
+        let mut pipeline = Self::new_already_spawned(
+            id,
+            browsing_context_id,
+            webview_id,
+            opener,
             event_loop,
             constellation.paint_proxy.clone(),
             webview_hidden,
-            new_pipeline_info.load_data,
-        ))
+            load_data,
+            document_site,
+        );
+        pipeline.navigation = Some(navigation);
+        Ok(pipeline)
     }
 
     /// Creates a new `Pipeline`, after it has been spawned in its [`EventLoop`].
@@ -123,6 +163,7 @@ impl Pipeline {
         paint_proxy: PaintProxy,
         webview_hidden: bool,
         load_data: LoadData,
+        document_site: DocumentSite<Host>,
     ) -> Self {
         let pipeline = Self {
             id,
@@ -145,6 +186,8 @@ impl Pipeline {
             focus_sequence: FocusSequenceNumber::default(),
             // Assume that every new Pipeline has an active document until told otherwise.
             has_active_document: true,
+            document_site,
+            navigation: None,
         };
 
         if webview_hidden {

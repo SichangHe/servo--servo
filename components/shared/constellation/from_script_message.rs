@@ -19,13 +19,18 @@ use embedder_traits::{
 use encoding_rs::Encoding;
 use euclid::default::Size2D as UntypedSize2D;
 use fonts_traits::SystemFontServiceProxySender;
-use http::{HeaderMap, Method};
+use http::header::{
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION, CONTENT_TYPE,
+};
+use http::{HeaderMap, Method, StatusCode};
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     Destination, InsecureRequestsPolicy, Referrer, RequestBody, UpgradeInsecureNavigations,
 };
-use net_traits::{ReferrerPolicy, ResourceThreads};
+use net_traits::response::ResponseInit;
+use net_traits::{FetchResponseMsg, ReferrerPolicy, ResourceThreads};
 use paint_api::CrossProcessPaintApi;
 use profile_traits::mem::MemoryReportResult;
 use profile_traits::{mem, time as profile_time};
@@ -45,6 +50,7 @@ use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use strum::IntoStaticStr;
+use uuid::Uuid;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 
@@ -188,6 +194,38 @@ pub struct LoadData {
 }
 
 impl LoadData {
+    /// Steps 12 and 13 of <https://fetch.spec.whatwg.org/#http-redirect-fetch>: what later
+    /// requests of this load look like after a response of `from` with `status` redirected it
+    /// to `to`. Returns whether the request became a `GET` without body.
+    pub fn redirected(&mut self, status: u16, from: &ServoUrl, to: &ServoUrl) -> bool {
+        let becomes_get = match StatusCode::from_u16(status) {
+            Ok(StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND) => self.method == Method::POST,
+            Ok(StatusCode::SEE_OTHER) => self.method != Method::GET && self.method != Method::HEAD,
+            _ => false,
+        };
+        if becomes_get {
+            self.become_get();
+        }
+        if from.origin() != to.origin() {
+            self.headers.remove(AUTHORIZATION);
+        }
+        becomes_get
+    }
+
+    /// Make this a `GET` request without body.
+    pub fn become_get(&mut self) {
+        self.method = Method::GET;
+        self.data = None;
+        for name in [
+            CONTENT_ENCODING,
+            CONTENT_LANGUAGE,
+            CONTENT_LOCATION,
+            CONTENT_TYPE,
+        ] {
+            self.headers.remove(name);
+        }
+    }
+
     /// Create a new `LoadData` object.
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -842,8 +880,12 @@ pub enum ScriptToConstellationMessage {
     CreateAuxiliaryWebView(AuxiliaryWebViewCreationRequest),
     /// Mark a new document as active
     ActivateDocument,
-    /// Update the pipeline Url, which can change after redirections.
-    SetFinalUrl(ServoUrl),
+    /// Update the pipeline Url, which can change after redirections. The constellation refuses
+    /// a URL of another site than the pipeline was created for. The flag is whether a redirect
+    /// turned the request into a `GET`, so that reloading the document does not repeat a `POST`.
+    SetFinalUrl(ServoUrl, bool),
+    /// The document of this navigation may not run in this pipeline: continue in another one.
+    MoveNavigation(Box<MovedNavigation>),
     /// A log entry, with the top-level browsing context id and thread name
     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
     /// Discard the document.
@@ -902,6 +944,55 @@ impl fmt::Debug for ScriptToConstellationMessage {
         let variant_string: &'static str = self.into();
         write!(formatter, "ScriptMsg::{variant_string}")
     }
+}
+
+/// Known only to the constellation and the event loop that hosts one pipeline, so that other
+/// event loops cannot answer that pipeline's navigation request.
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NavigationKey(Uuid);
+
+impl NavigationKey {
+    #[expect(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl fmt::Debug for NavigationKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("NavigationKey(..)")
+    }
+}
+
+/// See [`ScriptToConstellationMessage::MoveNavigation`].
+#[derive(Debug, Deserialize, Serialize)]
+pub struct MovedNavigation {
+    /// The key from the `NewPipelineInfo` of the pipeline.
+    pub key: NavigationKey,
+    /// Whether a redirect that the pipeline followed itself turned the request into a `GET`.
+    pub became_get: bool,
+    /// What the new pipeline goes on with.
+    pub navigation: ContinuedNavigation,
+}
+
+/// A navigation that another pipeline started.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ContinuedNavigation {
+    /// The URLs requested so far.
+    pub url_list: Vec<UrlWithBlobClaim>,
+    /// The last response.
+    pub response: ContinuedResponse,
+}
+
+/// The response to the last request of a [`ContinuedNavigation`].
+#[expect(clippy::large_enum_variant)]
+#[derive(Debug, Deserialize, Serialize)]
+pub enum ContinuedResponse {
+    /// A redirect to another site. It has not been followed yet: the new pipeline does, with
+    /// the network state of the new site.
+    Redirect(ResponseInit, ReferrerPolicy),
+    /// A response with `Content-Security-Policy: sandbox` from this URL.
+    Sandboxed(ServoUrl, GenericReceiver<FetchResponseMsg>),
 }
 
 /// <https://html.spec.whatwg.org/multipage/#target-snapshot-params>

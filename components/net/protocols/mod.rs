@@ -9,13 +9,14 @@ use std::ops::Bound;
 use std::pin::Pin;
 
 use headers::Range;
-use http::StatusCode;
+use http::header::LOCATION;
+use http::{HeaderValue, StatusCode};
 use log::error;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::filemanager_thread::RelativePos;
-use net_traits::request::Request;
+use net_traits::request::{Request, RequestMode};
 use net_traits::response::Response;
-use net_traits::{DiscardFetch, NetworkError};
+use net_traits::{DiscardFetch, NetworkError, ResourceFetchTiming};
 use rustc_hash::FxHashMap;
 use servo_url::ServoUrl;
 use url::Position;
@@ -220,6 +221,21 @@ impl ProtocolHandler for WebPageContentProtocolHandler {
         // Ensure we did a proper substitution with a HTTP result
         assert!(matches!(result_url.scheme(), "http" | "https"));
         // Step 9. Navigate an appropriate navigable to resultURL.
+        if request.mode == RequestMode::Navigate {
+            // As a redirect, so that the document gets the event loop and the network state of
+            // the handler's site.
+            let Ok(location) = HeaderValue::from_str(result_url.as_str()) else {
+                return Box::pin(future::ready(Response::network_error(
+                    NetworkError::ProtocolHandlerSubstitutionError,
+                )));
+            };
+            let timing = ResourceFetchTiming::new(request.timing_type());
+            let mut response = Response::new(request.current_url(), timing);
+            response.status = StatusCode::FOUND.into();
+            response.headers.insert(LOCATION, location);
+            response.location_url = Some(Ok(result_url));
+            return Box::pin(future::ready(response));
+        }
         request
             .url_list
             .push(UrlWithBlobClaim::new(result_url, None));

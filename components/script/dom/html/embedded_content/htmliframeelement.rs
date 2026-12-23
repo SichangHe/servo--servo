@@ -701,6 +701,13 @@ impl HTMLIFrameElement {
         }
     }
 
+    /// The constellation continues the navigation to `old` in the pipeline `new`.
+    pub(crate) fn move_navigation(&self, old: PipelineId, new: PipelineId) {
+        if self.pending_pipeline_id.get() == Some(old) {
+            self.pending_pipeline_id.set(Some(new));
+        }
+    }
+
     /// Returns true if the contained pipeline was updated, false otherwise.
     /// This can occur if the iframe's nested browsing context has changed
     /// since the asynchronous update was started.

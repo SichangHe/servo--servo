@@ -65,8 +65,8 @@ use metrics::MAX_TASK_NS;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::image_cache::{ImageCache, ImageCacheFactory, ImageCacheResponseMessage};
-use net_traits::pub_domains::is_same_site;
-use net_traits::request::{Referrer, RequestId, UpgradeInsecureNavigations};
+use net_traits::pub_domains::{is_same_site, registered_domain_name};
+use net_traits::request::{RequestId, UpgradeInsecureNavigations};
 use net_traits::response::ResponseInit;
 use net_traits::{
     FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ResourceFetchTiming, ResourceThreads,
@@ -98,15 +98,15 @@ use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::opts::{self, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
+use servo_constellation_traits::{
+    ContinuedNavigation, ContinuedResponse, LoadData, LoadOrigin, MovedNavigation,
+    NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation, ScreenshotReadinessResponse,
+    ScriptToConstellationChan, ScriptToConstellationMessage, ScrollStateUpdate, ServiceWorkerState,
+    StructuredSerializedData, TargetSnapshotParams, WindowSizeType,
+};
 #[cfg(feature = "devtools")]
 use servo_constellation_traits::{
     HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
-};
-use servo_constellation_traits::{
-    LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
-    ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
-    ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
-    WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 use smallvec::SmallVec;
@@ -1880,6 +1880,20 @@ impl ScriptThread {
                 new_pipeline_id,
                 reason,
             ),
+            ScriptThreadMessage::MoveIframeNavigation {
+                parent,
+                browsing_context_id,
+                old_pipeline_id,
+                new_pipeline_id,
+            } => {
+                let iframe = self
+                    .documents
+                    .borrow()
+                    .find_iframe(parent, browsing_context_id);
+                if let Some(iframe) = iframe {
+                    iframe.move_navigation(old_pipeline_id, new_pipeline_id);
+                }
+            },
             ScriptThreadMessage::UpdateHistoryState(pipeline_id, history_state_id, url) => {
                 self.handle_update_history_state_msg(cx, pipeline_id, history_state_id, url)
             },
@@ -2158,6 +2172,14 @@ impl ScriptThread {
                 message,
             } => {
                 self.handle_navigation_response(cx, pipeline_id, *message);
+            },
+            MainThreadScriptMsg::SandboxedNavigationResponse {
+                pipeline_id,
+                url,
+                receiver,
+            } => {
+                let response = ContinuedResponse::Sandboxed(url.clone(), receiver);
+                self.move_navigation(pipeline_id, &url, response);
             },
             MainThreadScriptMsg::WorkletLoaded(pipeline_id) => {
                 self.handle_worklet_loaded(pipeline_id)
@@ -3620,8 +3642,10 @@ impl ScriptThread {
         };
 
         let final_url = metadata.final_url.clone();
-        let _ = script_to_constellation_chan
-            .send(ScriptToConstellationMessage::SetFinalUrl(final_url.clone()));
+        let _ = script_to_constellation_chan.send(ScriptToConstellationMessage::SetFinalUrl(
+            final_url.clone(),
+            incomplete.became_get,
+        ));
 
         debug!(
             "ScriptThread: loading {} on pipeline {:?}",
@@ -4239,16 +4263,35 @@ impl ScriptThread {
             .borrow_mut()
             .push((incomplete.pipeline_id, context));
 
-        let request_builder = incomplete.request_builder();
         let (resource_threads, _) =
             self.threads_for(incomplete.pipeline_id, incomplete.parent_info);
-        incomplete.controller = FetchController::new(
-            request_builder.id,
-            false,
-            resource_threads.core_thread.clone(),
-        );
-        NavigationListener::new(request_builder, self.senders.self_sender.clone())
-            .initiate_fetch(&resource_threads.core_thread, None);
+        let sender = self.senders.self_sender.clone();
+        let redirect = match incomplete.continued_response.take() {
+            None => None,
+            Some(ContinuedResponse::Redirect(response, referrer_policy)) => {
+                Some((response, referrer_policy))
+            },
+            Some(ContinuedResponse::Sandboxed(_, receiver)) => {
+                let pipeline_id = incomplete.pipeline_id;
+                self.incomplete_loads.borrow_mut().push(incomplete);
+                thread::Builder::new()
+                    .name(format!("Response{pipeline_id}"))
+                    .spawn(move || {
+                        while let Ok(message) = receiver.recv() {
+                            let message = MainThreadScriptMsg::NavigationResponse {
+                                pipeline_id,
+                                message: Box::new(message),
+                            };
+                            if sender.send(message).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .expect("Thread spawning failed");
+                return;
+            },
+        };
+        incomplete.fetch(redirect, &resource_threads.core_thread, sender);
         self.incomplete_loads.borrow_mut().push(incomplete);
     }
 
@@ -4385,7 +4428,38 @@ impl ScriptThread {
         // TODO(mrobinson): This tries to accomplish some steps from
         // <https://html.spec.whatwg.org/multipage/#process-a-navigate-fetch>, but it's
         // very out of sync with the specification.
-        assert!(metadata.location_url.is_some());
+        let Some(Ok(location_url)) = &metadata.location_url else {
+            unreachable!("Should only be called for redirects");
+        };
+
+        let headers = metadata
+            .headers
+            .as_ref()
+            .map(|headers| headers.clone().into_inner())
+            .unwrap_or_default();
+
+        let response = ResponseInit {
+            url: metadata.final_url.clone(),
+            location_url: metadata.location_url.clone(),
+            headers,
+            referrer: metadata.referrer.clone(),
+            status_code: metadata
+                .status
+                .try_code()
+                .map(|code| code.as_u16())
+                .unwrap_or(200),
+        };
+
+        // This pipeline has the channels of one site, so it neither requests nor shows
+        // documents of another one.
+        if registered_domain_name(&metadata.final_url) != registered_domain_name(location_url) {
+            self.move_navigation(
+                id,
+                &metadata.final_url,
+                ContinuedResponse::Redirect(response, metadata.referrer_policy),
+            );
+            return;
+        }
 
         let mut incomplete_loads = self.incomplete_loads.borrow_mut();
         let Some(incomplete_load) = incomplete_loads
@@ -4403,47 +4477,50 @@ impl ScriptThread {
                 metadata.final_url.clone(),
             ));
 
-        let mut request_builder = incomplete_load.request_builder();
-        request_builder.referrer = metadata
-            .referrer
-            .clone()
-            .map(Referrer::ReferrerUrl)
-            .unwrap_or(Referrer::NoReferrer);
-        request_builder.referrer_policy = metadata.referrer_policy;
-        request_builder.origin = request_builder
-            .client
-            .as_ref()
-            .expect("Must have a client during redirect")
-            .origin
-            .clone();
-
-        let headers = metadata
-            .headers
-            .as_ref()
-            .map(|headers| headers.clone().into_inner())
-            .unwrap_or_default();
-
-        let response_init = Some(ResponseInit {
-            url: metadata.final_url.clone(),
-            location_url: metadata.location_url.clone(),
-            headers,
-            referrer: metadata.referrer.clone(),
-            status_code: metadata
-                .status
-                .try_code()
-                .map(|code| code.as_u16())
-                .unwrap_or(200),
-        });
-
         let (resource_threads, _) =
             self.threads_for(incomplete_load.pipeline_id, incomplete_load.parent_info);
-        incomplete_load.controller = FetchController::new(
-            request_builder.id,
-            false,
-            resource_threads.core_thread.clone(),
+        incomplete_load.fetch(
+            Some((response, metadata.referrer_policy)),
+            &resource_threads.core_thread,
+            self.senders.self_sender.clone(),
         );
-        NavigationListener::new(request_builder, self.senders.self_sender.clone())
-            .initiate_fetch(&resource_threads.core_thread, response_init);
+    }
+
+    /// Have the constellation continue a load from `response`, a response of `url`, in another
+    /// pipeline. This one will not have a document.
+    fn move_navigation(&self, id: PipelineId, url: &ServoUrl, response: ContinuedResponse) {
+        let mut incomplete_loads = self.incomplete_loads.borrow_mut();
+        let Some(index) = incomplete_loads
+            .iter()
+            .position(|incomplete_load| incomplete_load.pipeline_id == id)
+        else {
+            return;
+        };
+        let mut incomplete_load = incomplete_loads.remove(index);
+        self.incomplete_parser_contexts
+            .0
+            .borrow_mut()
+            .retain(|(pipeline_id, _)| *pipeline_id != id);
+        if matches!(response, ContinuedResponse::Redirect(..)) {
+            incomplete_load
+                .url_list
+                .push(UrlWithBlobClaim::from_url_without_having_claimed_blob(
+                    url.clone(),
+                ));
+        }
+        let moved = MovedNavigation {
+            key: incomplete_load.navigation_key,
+            became_get: incomplete_load.became_get,
+            navigation: ContinuedNavigation {
+                url_list: incomplete_load.url_list.clone(),
+                response,
+            },
+        };
+        let _ = self.senders.pipeline_to_constellation_sender.send((
+            incomplete_load.webview_id(),
+            id,
+            ScriptToConstellationMessage::MoveNavigation(Box::new(moved)),
+        ));
     }
 
     /// Synchronously fetch a page with fixed content. Stores the `InProgressLoad`

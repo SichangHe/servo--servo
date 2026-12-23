@@ -19,11 +19,14 @@ use profile_traits::mem::{self as profile_mem, OpaqueSender, ReportsChan};
 use profile_traits::time::{self as profile_time};
 use rustc_hash::FxHashSet;
 use script_traits::{Painter, ScriptThreadMessage};
-use servo_base::generic_channel::{GenericCallback, GenericSender, RoutedReceiver};
+use servo_base::generic_channel::{
+    GenericCallback, GenericReceiver, GenericSender, RoutedReceiver,
+};
 use servo_base::id::{PipelineId, WebViewId};
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
 use servo_constellation_traits::ScriptToConstellationMessage;
+use servo_url::ServoUrl;
 use stylo_atoms::Atom;
 use timers::TimerScheduler;
 #[cfg(feature = "webgpu")]
@@ -83,6 +86,7 @@ impl MixedMessage {
                 ScriptThreadMessage::NavigateIframe(id, ..) => Some(*id),
                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
+                ScriptThreadMessage::MoveIframeNavigation { parent: id, .. } => Some(*id),
                 ScriptThreadMessage::UpdateHistoryState(id, ..) => Some(*id),
                 ScriptThreadMessage::RemoveHistoryStates(id, ..) => Some(*id),
 
@@ -128,6 +132,9 @@ impl MixedMessage {
                     _,
                 )) => Some(*pipeline_id),
                 MainThreadScriptMsg::NavigationResponse { pipeline_id, .. } => Some(*pipeline_id),
+                MainThreadScriptMsg::SandboxedNavigationResponse { pipeline_id, .. } => {
+                    Some(*pipeline_id)
+                },
                 MainThreadScriptMsg::WorkletLoaded(pipeline_id) => Some(*pipeline_id),
                 MainThreadScriptMsg::RegisterPaintWorklet { pipeline_id, .. } => Some(*pipeline_id),
                 MainThreadScriptMsg::Inactive => None,
@@ -165,6 +172,13 @@ pub(crate) enum MainThreadScriptMsg {
     NavigationResponse {
         pipeline_id: PipelineId,
         message: Box<FetchResponseMsg>,
+    },
+    /// The response from `url` sandboxes its document, which must not run in this pipeline.
+    /// All of its messages go to `receiver`.
+    SandboxedNavigationResponse {
+        pipeline_id: PipelineId,
+        url: ServoUrl,
+        receiver: GenericReceiver<FetchResponseMsg>,
     },
     /// Notifies the script thread that a new paint worklet has been registered.
     RegisterPaintWorklet {

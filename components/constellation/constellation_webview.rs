@@ -353,6 +353,26 @@ impl ConstellationWebView {
         Some(self.pending_changes.swap_remove(pending_index))
     }
 
+    /// The pending change that waits for `old` now waits for `new`. Returns it, or `None` if
+    /// there is none.
+    pub(crate) fn move_pending_change(
+        &mut self,
+        old: PipelineId,
+        new: PipelineId,
+    ) -> Option<&SessionHistoryChange> {
+        let change = self
+            .pending_changes
+            .iter_mut()
+            .find(|change| change.new_pipeline_id == old)?;
+        change.new_pipeline_id = new;
+        if let Some(traversal) = &mut self.ongoing_history_traversal_request &&
+            traversal.pipelines_awaiting_activation.remove(&old)
+        {
+            traversal.pipelines_awaiting_activation.insert(new);
+        }
+        Some(change)
+    }
+
     pub(crate) fn remove_pending_changes_for_browsing_context_id(
         &mut self,
         browsing_context_id: BrowsingContextId,

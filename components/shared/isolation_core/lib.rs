@@ -4,7 +4,7 @@
 
 //! Verified isolation core: the single source of truth for which partition a message from a
 //! script event loop may reach, for web storage and for network state, and which documents the
-//! constellation may place in one event loop.
+//! constellation may place in one event loop, and which URLs their event loop may claim.
 //!
 //! This file is plain Rust for `cargo` (the `verus!` macro erases specs and proofs when
 //! `verus_keep_ghost` is unset) and is checked as is by Verus:
@@ -600,6 +600,200 @@ pub proof fn lemma_split_loop_one_partition<L, W, S>(
     lemma_split_loop_one_key(private, attempts, i, j);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Navigation: which site a document is granted, and which URLs its event loop may claim
+
+/// How the site that a document's channels are granted follows from the site of its URL.
+pub enum DocumentGrant<S> {
+    /// The site of its URL.
+    Url,
+    /// about:blank and about:srcdoc: that of the document it inherits its origin from.
+    Inherited(Option<S>),
+    /// Sandboxed: none.
+    Opaque,
+}
+
+/// Site of the one document that a pipeline was made for. The constellation keeps it with the
+/// pipeline: the channels are granted [`Self::granted`], and the event loop may later claim
+/// only URLs that [`Self::admits_url`] accepts.
+pub struct DocumentSite<S> {
+    /// Site of the URL that the pipeline requests; `None` if it has no host.
+    url: Option<S>,
+    grant: DocumentGrant<S>,
+}
+
+/// Why a navigation leaves the pipeline that sent its request, as claimed by the event loop.
+pub enum NavigationMove<S> {
+    /// The response of a URL of site `from` redirects to one of site `to`, not requested yet.
+    Redirect { from: Option<S>, to: Option<S> },
+    /// The response of a URL of site `from` sandboxes its document. The loop hands it over.
+    SandboxedResponse { from: Option<S> },
+}
+
+pub closed spec fn document_site_spec<S>(
+    sandboxed: bool, inherits: bool, creator: Option<S>, url: Option<S>) -> DocumentSite<S> {
+    DocumentSite {
+        url,
+        grant: if sandboxed { DocumentGrant::Opaque }
+            else if inherits { DocumentGrant::Inherited(creator) }
+            else { DocumentGrant::Url },
+    }
+}
+
+impl<S> DocumentSite<S> {
+    pub closed spec fn url_spec(self) -> Option<S> { self.url }
+
+    pub closed spec fn granted_spec(self) -> Option<S> {
+        match self.grant {
+            DocumentGrant::Url => self.url,
+            DocumentGrant::Inherited(site) => site,
+            DocumentGrant::Opaque => None,
+        }
+    }
+
+    /// The URL's site, or the granted one (about:blank after `document.open()`).
+    pub open spec fn admits_url_spec(self, claimed: Option<S>) -> bool {
+        claimed == self.url_spec() || (claimed is Some && claimed == self.granted_spec())
+    }
+
+    /// Site for the pipeline that takes the navigation over; `None`: refused.
+    pub closed spec fn after_move_spec(self, m: NavigationMove<S>) -> Option<DocumentSite<S>> {
+        match m {
+            NavigationMove::Redirect { from, to } => if self.admits_url_spec(from) && to is Some {
+                Some(document_site_spec(self.grant is Opaque, false, None, to))
+            } else { None },
+            NavigationMove::SandboxedResponse { from } => if self.admits_url_spec(from) {
+                Some(document_site_spec(true, false, None, from))
+            } else { None },
+        }
+    }
+}
+
+impl<S: PartialEq> DocumentSite<S> {
+    /// `url`: site of the URL to request. `inherits`: the document gets its origin from a
+    /// document that was granted `creator`.
+    pub fn new(sandboxed: bool, inherits: bool, creator: Option<S>, url: Option<S>) -> (r: Self)
+        ensures r == document_site_spec(sandboxed, inherits, creator, url),
+    {
+        let grant = if sandboxed { DocumentGrant::Opaque }
+            else if inherits { DocumentGrant::Inherited(creator) }
+            else { DocumentGrant::Url };
+        DocumentSite { url, grant }
+    }
+
+    /// The site to grant the pipeline's channels; `None` is opaque.
+    pub fn granted(&self) -> (r: Option<&S>)
+        ensures (match r { Some(s) => Some(*s), None => None }) == self.granted_spec(),
+    {
+        match &self.grant {
+            DocumentGrant::Url => self.url.as_ref(),
+            DocumentGrant::Inherited(site) => site.as_ref(),
+            DocumentGrant::Opaque => None,
+        }
+    }
+
+    /// Whether the event loop may say that the document has a URL of site `claimed`.
+    pub fn admits_url(&self, claimed: &Option<S>) -> (r: bool)
+        requires obeys_concrete_eq::<S>(),
+        ensures r == self.admits_url_spec(*claimed),
+    {
+        if same_site(claimed, &self.url) { return true; }
+        proof { reveal(obeys_concrete_eq); }
+        match (claimed, self.granted()) {
+            (Some(claimed), Some(granted)) => claimed.eq(granted),
+            _ => false,
+        }
+    }
+
+    /// Site for the pipeline that takes the navigation over from this one, which has no
+    /// document yet. `None`: this pipeline cannot have got that response, refuse.
+    pub fn after_move(&self, m: NavigationMove<S>) -> (r: Option<Self>)
+        requires obeys_concrete_eq::<S>(),
+        ensures r == self.after_move_spec(m),
+    {
+        match m {
+            NavigationMove::Redirect { from, to } => {
+                if !self.admits_url(&from) || to.is_none() { return None; }
+                let sandboxed = match self.grant { DocumentGrant::Opaque => true, _ => false };
+                Some(Self::new(sandboxed, false, None, to))
+            },
+            NavigationMove::SandboxedResponse { from } => {
+                if !self.admits_url(&from) { return None; }
+                Some(Self::new(true, false, None, from))
+            },
+        }
+    }
+}
+
+/// Site of the pipeline that ends up with the navigation after `moves`, whatever the event
+/// loops involved claimed; `None` if one was refused.
+pub open spec fn navigation_run<S>(start: DocumentSite<S>, moves: Seq<NavigationMove<S>>) -> Option<DocumentSite<S>>
+    decreases moves.len(),
+{
+    if moves.len() == 0 { Some(start) } else {
+        match navigation_run(start, moves.drop_last()) {
+            Some(site) => site.after_move_spec(moves.last()),
+            None => None,
+        }
+    }
+}
+
+/// After any chain of redirects and handovers, a document that is shown with a URL of some
+/// site runs with the channels of that very site, or with opaque ones.
+pub proof fn lemma_navigation_url_matches_grant<S>(
+    sandboxed: bool, inherits: bool, creator: Option<S>, url: Option<S>, moves: Seq<NavigationMove<S>>,
+    claimed: Option<S>)
+    requires
+        inherits ==> url is None,
+        navigation_run(document_site_spec(sandboxed, inherits, creator, url), moves) is Some,
+        navigation_run(document_site_spec(sandboxed, inherits, creator, url), moves).unwrap().admits_url_spec(claimed),
+    ensures ({
+        let site = navigation_run(document_site_spec(sandboxed, inherits, creator, url), moves).unwrap();
+        &&& site.granted_spec() is None || claimed is None || claimed == site.granted_spec()
+        &&& sandboxed ==> site.granted_spec() is None
+    }),
+    decreases moves.len(),
+{
+    let start = document_site_spec(sandboxed, inherits, creator, url);
+    if moves.len() > 0 {
+        if sandboxed { lemma_navigation_sandbox_kept(start, moves); }
+    }
+}
+
+proof fn lemma_navigation_sandbox_kept<S>(start: DocumentSite<S>, moves: Seq<NavigationMove<S>>)
+    requires start.grant is Opaque, navigation_run(start, moves) is Some,
+    ensures navigation_run(start, moves).unwrap().grant is Opaque,
+    decreases moves.len(),
+{
+    if moves.len() > 0 { lemma_navigation_sandbox_kept(start, moves.drop_last()); }
+}
+
+/// Every hop of a redirect chain is requested on channels of its own: for a URL of site `to`,
+/// in the network partition (top-level site, `to`), or an opaque one that belongs to that hop.
+pub proof fn lemma_navigation_hop_partition<S, L>(
+    before: DocumentSite<S>, from: Option<S>, to: Option<S>, scope: L, top: Option<S>)
+    requires before.after_move_spec(NavigationMove::Redirect { from, to }) is Some,
+    ensures ({
+        let after = before.after_move_spec(NavigationMove::Redirect { from, to }).unwrap();
+        let key = key_from_grant(scope, top, after.granted_spec());
+        &&& after.url_spec() == to && to is Some
+        &&& key == PartitionKey::<S, L>::Opaque(scope)
+            || (top is Some && key == PartitionKey::<S, L>::Site(top.unwrap(), to.unwrap()))
+        &&& before.granted_spec() is Some && top is Some ==> key is Site
+    }),
+{
+}
+
+/// A response that an event loop hands over, so could have forged, never runs with the
+/// channels of any site.
+pub proof fn lemma_handed_over_response_is_opaque<S>(before: DocumentSite<S>, from: Option<S>)
+    ensures
+        before.after_move_spec(NavigationMove::SandboxedResponse { from }) is Some <==> before.admits_url_spec(from),
+        before.after_move_spec(NavigationMove::SandboxedResponse { from }) is Some ==>
+            before.after_move_spec(NavigationMove::SandboxedResponse { from }).unwrap().granted_spec() is None,
+{
+}
+
 } // verus!
 
 #[cfg(all(test, not(verus_keep_ghost)))]
@@ -665,5 +859,55 @@ mod tests {
         assert_eq!(key(true, "b.com", "a.com"), key(true, "b.com", "a.com"));
         assert_eq!(key(true, "", "a.com"), None);
         assert_eq!(key(true, "a.com", ""), None);
+    }
+
+    fn site(name: &'static str) -> Option<&'static str> {
+        Some(name).filter(|name| !name.is_empty())
+    }
+
+    #[test]
+    fn document_claims_only_its_own_urls() {
+        let document = DocumentSite::new(false, false, None, site("a.com"));
+        assert_eq!(document.granted(), Some(&"a.com"));
+        assert!(document.admits_url(&site("a.com")));
+        assert!(!document.admits_url(&site("c.com")) && !document.admits_url(&None));
+
+        // about:blank, also after `document.open()`.
+        let blank = DocumentSite::new(false, true, site("a.com"), None);
+        assert_eq!(blank.granted(), Some(&"a.com"));
+        assert!(blank.admits_url(&None) && blank.admits_url(&site("a.com")));
+        assert!(!blank.admits_url(&site("c.com")));
+
+        let sandboxed = DocumentSite::new(true, false, None, site("a.com"));
+        assert_eq!(sandboxed.granted(), None);
+        assert!(sandboxed.admits_url(&site("a.com")) && !sandboxed.admits_url(&site("c.com")));
+    }
+
+    #[test]
+    fn redirect_moves_to_the_next_site() {
+        let redirect = |from, to| NavigationMove::Redirect { from: site(from), to: site(to) };
+        let first = DocumentSite::new(false, false, None, site("a.com"));
+        assert!(first.after_move(redirect("b.com", "c.com")).is_none());
+        assert!(first.after_move(redirect("a.com", "")).is_none());
+        let second = first.after_move(redirect("a.com", "b.com")).unwrap();
+        let third = second.after_move(redirect("b.com", "c.com")).unwrap();
+        assert_eq!(second.granted(), Some(&"b.com"));
+        assert_eq!(third.granted(), Some(&"c.com"));
+        assert!(!third.admits_url(&site("a.com")));
+
+        let sandboxed = DocumentSite::new(true, false, None, site("a.com"));
+        let sandboxed = sandboxed.after_move(redirect("a.com", "c.com")).unwrap();
+        assert_eq!(sandboxed.granted(), None);
+        assert!(sandboxed.admits_url(&site("c.com")) && !sandboxed.admits_url(&site("a.com")));
+    }
+
+    #[test]
+    fn handed_over_response_is_opaque() {
+        let response = |from| NavigationMove::SandboxedResponse { from: site(from) };
+        let first = DocumentSite::new(false, false, None, site("a.com"));
+        assert!(first.after_move(response("c.com")).is_none());
+        let sandboxed = first.after_move(response("a.com")).unwrap();
+        assert_eq!(sandboxed.granted(), None);
+        assert!(sandboxed.admits_url(&site("a.com")));
     }
 }

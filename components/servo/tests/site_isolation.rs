@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Page-level tests of the preference `site_isolation_split_event_loops_by_top_level`.
+//! Page-level tests of site isolation: which event loop, and which cookies and storage, a
+//! document gets, with and without `site_isolation_split_event_loops_by_top_level`.
 //!
 //! Preferences are global, so run these one per process, as `cargo nextest` does.
 
@@ -10,16 +11,20 @@ mod common;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use http_body_util::combinators::BoxBody;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request as HyperRequest, Response as HyperResponse};
 use net::test_util::{Server, make_body, make_server, replace_host_table};
+use servo::protocol_handler::ProtocolRegistry;
 use servo::{
-    CreateNewWebViewRequest, JSValue, LoadStatus, RenderingContext, WebView, WebViewBuilder,
-    WebViewDelegate,
+    CreateNewWebViewRequest, JSValue, LoadStatus, RenderingContext, ServoBuilder, WebView,
+    WebViewBuilder, WebViewDelegate,
 };
 use servo_config::prefs::Preferences;
 use url::Url;
@@ -69,41 +74,109 @@ struct Browser {
     webview: WebView,
     delegate: Rc<Delegate>,
     port: u16,
+    /// `METHOD host/path [cookies]` of each request, in order, and the length of the body if
+    /// there is one.
+    requests: Arc<Mutex<Vec<String>>>,
     _server: Server,
     servo_test: ServoTest,
 }
 
 impl Browser {
-    /// Open `http://{host}{path}`. The path `/embed/x.test` is a page with an iframe of x.test.
+    /// Open `http://{host}{path}`. What the server does depends on the path:
+    /// - `/embed/x.test/path`: a page with an iframe of `x.test/path`
+    /// - `/to/302/x.test/path`: a redirect to `x.test/path` with status 302, setting a cookie
+    /// - `/bounce`: a redirect to `/bounce` of `b.test`, or of `a.test` if it is `b.test`
+    /// - `/sandbox/`: a page with `Content-Security-Policy: sandbox allow-scripts`
+    /// - else: a page without subresources
     fn new(split: bool, host: &str, path: &str) -> Self {
+        Self::new_with(split, host, path, |builder, preferences| {
+            builder.preferences(preferences)
+        })
+    }
+
+    fn new_with(
+        split: bool,
+        host: &str,
+        path: &str,
+        customize: impl FnOnce(ServoBuilder, Preferences) -> ServoBuilder,
+    ) -> Self {
         // First: starting the server initializes the global options, which Servo must do.
         let servo_test = ServoTest::new_with_builder(|builder| {
             let mut preferences = Preferences::default();
             preferences.network_http_proxy_uri = String::new();
             preferences.network_https_proxy_uri = String::new();
             preferences.site_isolation_split_event_loops_by_top_level = split;
-            builder.preferences(preferences)
+            customize(builder, preferences)
         });
 
         let ip = "127.0.0.1".parse().unwrap();
         replace_host_table(HashMap::from_iter(
-            ["a.test", "b.test", "www.b.test"].map(|host| (host.to_string(), ip)),
+            ["a.test", "b.test", "www.b.test", "c.test", "d.test"]
+                .map(|host| (host.to_string(), ip)),
         ));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
         let (server, url) = make_server(
-            |request: HyperRequest<Incoming>,
-             response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            move |request: HyperRequest<Incoming>,
+                  response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
                 let host = request.headers()["host"].to_str().unwrap();
-                let (_, port) = host.split_once(':').unwrap();
-                let iframe = match request.uri().path().strip_prefix("/embed/") {
-                    Some(frame) => format!("<iframe src='http://{frame}:{port}/'></iframe>"),
+                let (host, port) = host.split_once(':').unwrap();
+                let path = request.uri().path();
+                let cookies = request
+                    .headers()
+                    .get("cookie")
+                    .map_or("", |cookies| cookies.to_str().unwrap());
+                if path != "/favicon.ico" {
+                    let length = request
+                        .headers()
+                        .get("content-length")
+                        .map_or(String::new(), |length| {
+                            format!(" {}", length.to_str().unwrap())
+                        });
+                    log.lock().unwrap().push(format!(
+                        "{} {host}{path} [{cookies}]{length}",
+                        request.method()
+                    ));
+                }
+                let absolute = |target: &str| {
+                    let (host, path) = target.split_once('/').unwrap_or((target, ""));
+                    format!("http://{host}:{port}/{path}")
+                };
+
+                let headers = response.headers_mut();
+                headers.insert("content-type", "text/html".parse().unwrap());
+                if let Some(redirect) = path.strip_prefix("/to/") {
+                    let (status, target) = redirect.split_once('/').unwrap();
+                    headers.insert("location", absolute(target).parse().unwrap());
+                    headers.insert("set-cookie", "hop=1; path=/".parse().unwrap());
+                    *response.status_mut() = status.parse().unwrap();
+                    return;
+                }
+                if path == "/bounce" {
+                    let target = if host == "b.test" { "a.test" } else { "b.test" };
+                    let target = absolute(&format!("{target}/bounce"));
+                    headers.insert("location", target.parse().unwrap());
+                    *response.status_mut() = "302".parse().unwrap();
+                    return;
+                }
+                let mut text = String::new();
+                if path == "/sandbox/" {
+                    // More than one chunk.
+                    text = "a".repeat(1 << 20);
+                    headers.insert(
+                        "content-security-policy",
+                        "sandbox allow-scripts".parse().unwrap(),
+                    );
+                }
+                let iframe = match path.strip_prefix("/embed/") {
+                    Some(frame) => format!("<iframe src='{}'></iframe>", absolute(frame)),
                     None => String::new(),
                 };
-                response
-                    .headers_mut()
-                    .insert("content-type", "text/html".parse().unwrap());
                 *response.body_mut() = make_body(
-                    format!("<!DOCTYPE html><title>page</title><script>{SCRIPT}</script>{iframe}")
-                        .into_bytes(),
+                    format!(
+                        "<!DOCTYPE html><title>page</title><script>{SCRIPT}</script>{iframe}{text}"
+                    )
+                    .into_bytes(),
                 );
             },
         );
@@ -122,6 +195,7 @@ impl Browser {
             webview,
             delegate,
             port,
+            requests,
             _server: server,
             servo_test,
         };
@@ -177,6 +251,35 @@ impl Browser {
             self.eval(&popup, "document.URL + document.readyState") == format!("{url}complete")
         });
         popup
+    }
+
+    /// Go to `http://{url}` and wait until `http://{last}` has loaded.
+    fn go(&self, url: &str, last: &str) {
+        self.wait_for_page(last, || {
+            let (host, path) = url.split_once('/').unwrap();
+            let url = format!("http://{host}:{}/{path}", self.port);
+            self.webview.load(Url::parse(&url).unwrap());
+        });
+    }
+
+    /// Do `navigate` and wait until `http://{last}` has loaded.
+    fn wait_for_page(&self, last: &str, navigate: impl FnOnce()) {
+        self.eval(&self.webview, "window.left = true");
+        navigate();
+        let (host, path) = last.split_once('/').unwrap();
+        let expected = format!("undefinedhttp://{host}:{}/{path}complete", self.port);
+        let script = "window.left + document.URL + document.readyState";
+        self.wait_for(last, || {
+            // There is no document while a discarded one is reloaded.
+            let state = evaluate_javascript(&self.servo_test, self.webview.clone(), script);
+            matches!(state, Ok(JSValue::String(state)) if state == expected) &&
+                self.webview.load_status() == LoadStatus::Complete
+        });
+    }
+
+    /// The requests since the last call.
+    fn requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
     }
 
     fn finish(self) {
@@ -305,4 +408,322 @@ fn first_party_access_works_by_default() {
 #[test]
 fn first_party_access_works_when_split() {
     first_party_access(true);
+}
+
+const READ: &str = "[document.cookie, localStorage.getItem('key'), sessionStorage.getItem('key')]";
+
+fn write(value: &str) -> String {
+    format!(
+        "(document.cookie = 'key={value}; path=/', localStorage.setItem('key', '{value}'), \
+         sessionStorage.setItem('key', '{value}'))"
+    )
+}
+
+/// A page reached by a redirect from another site has the cookies and storage of its own site,
+/// and each request on the way has those of the site it goes to.
+fn redirected_page(split: bool) {
+    // The first load of a new WebView is redirected, too.
+    let browser = Browser::new(split, "a.test", "/to/302/c.test/");
+    let page = &browser.webview;
+    assert_eq!(
+        browser.requests(),
+        ["GET a.test/to/302/c.test/ []", "GET c.test/ []"]
+    );
+    browser.eval(page, &write("1"));
+    browser.go("c.test/", "c.test/");
+    assert_eq!(browser.eval(page, READ), "key=1,1,1");
+    browser.eval(page, &write("2"));
+    browser.go("b.test/", "b.test/");
+    browser.requests();
+
+    browser.go(
+        "a.test/to/307/b.test/to/302/a.test/to/301/c.test/",
+        "c.test/",
+    );
+    assert_eq!(
+        browser.requests(),
+        [
+            "GET a.test/to/307/b.test/to/302/a.test/to/301/c.test/ [hop=1]",
+            "GET b.test/to/302/a.test/to/301/c.test/ []",
+            "GET a.test/to/301/c.test/ [hop=1]",
+            "GET c.test/ [key=2]",
+        ]
+    );
+    assert_eq!(browser.eval(page, READ), "key=2,2,2");
+    // Within the page's site.
+    browser.go("a.test/to/302/www.b.test/to/302/b.test/", "b.test/");
+    assert_eq!(browser.eval(page, READ), "hop=1,,");
+    browser.finish();
+}
+
+#[test]
+fn redirected_page_by_default() {
+    redirected_page(false);
+}
+
+#[test]
+fn redirected_page_when_split() {
+    redirected_page(true);
+}
+
+/// The same for an iframe: it has the storage of its site under the page's site.
+fn redirected_iframe(split: bool) {
+    let browser = Browser::new(split, "c.test", "/");
+    let page = &browser.webview;
+    browser.eval(page, &write("top"));
+    browser.go("b.test/embed/c.test/", "b.test/embed/c.test/");
+    assert_eq!(browser.eval_in(page, "frames[0]", READ), ",,");
+    browser.eval_in(page, "frames[0]", &write("frame"));
+    browser.requests();
+
+    let embed = "b.test/embed/a.test/to/302/c.test/";
+    browser.go(embed, embed);
+    assert_eq!(
+        browser.requests(),
+        [
+            "GET b.test/embed/a.test/to/302/c.test/ []",
+            "GET a.test/to/302/c.test/ []",
+            "GET c.test/ [key=frame]",
+        ]
+    );
+    assert_eq!(
+        browser.eval_in(page, "frames[0]", READ),
+        "key=frame,frame,frame"
+    );
+
+    // The iframe navigates itself, into the site of the page.
+    let url = format!("http://a.test:{}/to/302/b.test/", browser.port);
+    browser.eval(
+        page,
+        "(document.title = 'embedder', document.querySelector('iframe').onload = \
+         () => window.loaded = frames[0].document.URL)",
+    );
+    browser.eval_in(page, "frames[0]", &format!("location.href = '{url}'"));
+    let expected = format!("http://b.test:{}/", browser.port);
+    browser.wait_for("iframe", || browser.eval(page, "window.loaded") == expected);
+    assert_eq!(
+        browser.requests(),
+        ["GET a.test/to/302/b.test/ [hop=1]", "GET b.test/ []"]
+    );
+    assert_eq!(
+        browser.eval(page, "frames[0].parent.document.title"),
+        "embedder"
+    );
+    browser.finish();
+}
+
+#[test]
+fn redirected_iframe_by_default() {
+    redirected_iframe(false);
+}
+
+#[test]
+fn redirected_iframe_when_split() {
+    redirected_iframe(true);
+}
+
+/// A redirect to another site neither repeats a `POST` nor loses its body.
+fn redirected_post(split: bool) {
+    let browser = Browser::new(split, "d.test", "/");
+    let page = &browser.webview;
+    let post = |url: &str| {
+        browser.requests();
+        browser.wait_for_page("c.test/", || {
+            let (host, path) = url.split_once('/').unwrap();
+            let url = format!("http://{host}:{}/{path}", browser.port);
+            browser.eval(
+                page,
+                &format!(
+                    "(() => {{ const form = document.createElement('form'); \
+                     form.method = 'post'; form.action = '{url}'; \
+                     form.innerHTML = '<input name=a value=12345>'; \
+                     document.documentElement.append(form); form.submit() }})()"
+                ),
+            );
+        });
+        browser.requests()
+    };
+    assert_eq!(
+        post("a.test/to/307/b.test/to/308/c.test/"),
+        [
+            "POST a.test/to/307/b.test/to/308/c.test/ [] 7",
+            "POST b.test/to/308/c.test/ [] 7",
+            "POST c.test/ [] 7",
+        ]
+    );
+    // Once a redirect has made it a `GET`, later ones do not bring the body back.
+    assert_eq!(
+        post("a.test/to/303/b.test/to/307/c.test/"),
+        [
+            "POST a.test/to/303/b.test/to/307/c.test/ [hop=1] 7",
+            "GET b.test/to/307/c.test/ [hop=1]",
+            "GET c.test/ []",
+        ]
+    );
+    assert_eq!(
+        post("b.test/to/302/www.b.test/to/307/b.test/to/307/c.test/"),
+        [
+            "POST b.test/to/302/www.b.test/to/307/b.test/to/307/c.test/ [hop=1] 7",
+            "GET www.b.test/to/307/b.test/to/307/c.test/ []",
+            "GET b.test/to/307/c.test/ [hop=1]",
+            "GET c.test/ []",
+        ]
+    );
+    // One history entry each.
+    assert_eq!(browser.eval(page, "history.length"), "4");
+    browser.finish();
+}
+
+#[test]
+fn redirected_post_by_default() {
+    redirected_post(false);
+}
+
+#[test]
+fn redirected_post_when_split() {
+    redirected_post(true);
+}
+
+/// Going back to a discarded document requests the URL that the redirects ended at, without
+/// repeating the `POST`.
+#[test]
+fn history_entry_of_redirected_post() {
+    let browser = Browser::new_with(true, "d.test", "/", |builder, mut preferences| {
+        // Discard all inactive documents.
+        preferences.session_history_max_length = 0;
+        builder.preferences(preferences)
+    });
+    let page = &browser.webview;
+    // Followed by another pipeline, and by the same one.
+    for host in ["a.test", "c.test"] {
+        browser.wait_for_page("c.test/", || {
+            let url = format!("http://{host}:{}/to/303/c.test/", browser.port);
+            browser.eval(
+                page,
+                &format!(
+                    "(() => {{ const form = document.createElement('form'); \
+                     form.method = 'post'; form.action = '{url}'; \
+                     document.documentElement.append(form); form.submit() }})()"
+                ),
+            );
+        });
+        browser.go("d.test/", "d.test/");
+        browser.requests();
+        browser.wait_for_page("c.test/", || {
+            page.go_back(1);
+        });
+        let requests = browser.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].starts_with("GET c.test/ "), "{requests:?}");
+    }
+    browser.finish();
+}
+
+/// Redirecting forever between two sites stops after 20 requests, as within one site.
+#[test]
+fn redirects_across_sites_are_limited() {
+    let browser = Browser::new(true, "c.test", "/");
+    browser.requests();
+    let url = format!("http://a.test:{}/bounce", browser.port);
+    browser.webview.load(Url::parse(&url).unwrap());
+    browser.wait_for("redirects", || browser.requests.lock().unwrap().len() >= 20);
+    let start = Instant::now();
+    browser.wait_for("more redirects", || {
+        start.elapsed() > Duration::from_millis(500)
+    });
+    assert_eq!(browser.requests().len(), 20);
+    browser.finish();
+}
+
+/// A page that handles a protocol has the cookies and storage of its own site.
+#[test]
+fn protocol_handler_page() {
+    // The handler's URL must be known before Servo starts, so before its server does.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let handler = format!("http://c.test:{}/", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\nhandler",
+            );
+        }
+    });
+
+    let browser = Browser::new_with(true, "c.test", "/", |builder, preferences| {
+        let mut registry = ProtocolRegistry::with_internal_protocols();
+        let url = format!("{handler}%s");
+        assert!(
+            registry
+                .register_page_content_handler("web+test".to_owned(), url)
+                .is_ok()
+        );
+        builder.preferences(preferences).protocol_registry(registry)
+    });
+    let page = &browser.webview;
+    browser.eval(page, "document.cookie = 'key=1; path=/'");
+    page.load(Url::parse("web+test:hello").unwrap());
+    let expected = format!("{handler}hello,handler");
+    browser.wait_for("handler", || {
+        browser.eval(page, "[document.URL, document.body.textContent]") == expected
+    });
+    assert_eq!(browser.eval(page, READ), "key=1,,");
+    browser.finish();
+}
+
+/// A document sandboxed by its response does not have the cookies of its site, and the
+/// response is not requested again to get there.
+fn sandboxed_response(split: bool) {
+    let browser = Browser::new(split, "c.test", "/");
+    let page = &browser.webview;
+    browser.eval(page, "document.cookie = 'key=1; path=/'");
+    let fetch = "fetch('/image', { mode: 'no-cors', credentials: 'include' }).then(\
+                 () => window.fetched = true, () => window.fetched = true)";
+    let describe = "[origin, document.URL, document.body.textContent.length]";
+    let expected = format!("null,http://c.test:{}/sandbox/,{}", browser.port, 1 << 20);
+
+    for url in ["c.test/sandbox/", "a.test/to/302/c.test/sandbox/"] {
+        browser.requests();
+        browser.go(url, "c.test/sandbox/");
+        assert_eq!(
+            browser.requests().last().unwrap(),
+            "GET c.test/sandbox/ [key=1]"
+        );
+        assert_eq!(browser.eval(page, describe), expected);
+        browser.eval(page, fetch);
+        browser.wait_for("fetch", || browser.eval(page, "window.fetched") == "true");
+        assert_eq!(browser.requests(), ["GET c.test/image []"]);
+    }
+
+    let embed = "c.test/embed/c.test/sandbox/";
+    browser.go(embed, embed);
+    assert_eq!(
+        browser.requests(),
+        [
+            "GET c.test/embed/c.test/sandbox/ [key=1]",
+            "GET c.test/sandbox/ [key=1]"
+        ]
+    );
+    assert_eq!(browser.eval_in(page, "frames[0]", describe), expected);
+    browser.eval_in(page, "frames[0]", fetch);
+    browser.wait_for("fetch", || {
+        browser.eval_in(page, "frames[0]", "window.fetched") == "true"
+    });
+    assert_eq!(browser.requests(), ["GET c.test/image []"]);
+
+    // Its site is unaffected.
+    browser.go("c.test/", "c.test/");
+    assert_eq!(browser.eval(page, "document.cookie"), "key=1");
+    browser.finish();
+}
+
+#[test]
+fn sandboxed_response_by_default() {
+    sandboxed_response(false);
+}
+
+#[test]
+fn sandboxed_response_when_split() {
+    sandboxed_response(true);
 }

@@ -49,9 +49,9 @@ use servo_bluetooth_traits::BluetoothRequest;
 use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::prefs::PrefValue;
 use servo_constellation_traits::{
-    KeyboardScroll, LoadData, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
-    ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData,
-    TargetSnapshotParams, WindowSizeType,
+    ContinuedNavigation, KeyboardScroll, LoadData, NavigationHistoryBehavior, NavigationKey,
+    PaintMetricEvent, RemoteFocusOperation, ScriptToConstellationSender, ScrollStateUpdate,
+    ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams, WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
@@ -78,7 +78,7 @@ pub struct WebViewState {
 }
 
 /// The initial data required to create a new `Pipeline` attached to an existing `ScriptThread`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct NewPipelineInfo {
     /// The [`WebViewState`] of the `WebView` that this pipeline belongs to.
     pub webview_state: WebViewState,
@@ -106,6 +106,10 @@ pub struct NewPipelineInfo {
     pub resource_threads: ResourceThreads,
     /// Web storage channels of this pipeline only (same grant).
     pub storage_threads: StorageThreads,
+    /// Needed to move this navigation to another pipeline.
+    pub navigation_key: NavigationKey,
+    /// If set, do not request the document but go on from this response.
+    pub continued_navigation: Option<ContinuedNavigation>,
 }
 
 /// When a pipeline is closed, should its browsing context be discarded too?
@@ -251,6 +255,17 @@ pub enum ScriptThreadMessage {
         PipelineId,
         UpdatePipelineIdReason,
     ),
+    /// The ongoing navigation of an iframe moved to another pipeline.
+    MoveIframeNavigation {
+        /// The pipeline of the document that the iframe element is in.
+        parent: PipelineId,
+        /// The browsing context of the iframe.
+        browsing_context_id: BrowsingContextId,
+        /// The pipeline that started the navigation.
+        old_pipeline_id: PipelineId,
+        /// The pipeline that will have the document.
+        new_pipeline_id: PipelineId,
+    },
     /// Updates the history state and url of a given pipeline.
     UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl),
     /// Removes inaccesible history states.

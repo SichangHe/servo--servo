@@ -6,7 +6,7 @@
 //! Any redirects that are encountered are followed. Whenever a non-redirect
 //! response is received, it is forwarded to the appropriate script thread.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
@@ -18,21 +18,23 @@ use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{
-    CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
+    CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode, Referrer,
     RequestBuilder, RequestClient, RequestMode,
 };
 use net_traits::response::ResponseInit;
 use net_traits::{
     BoxedFetchCallback, CoreResourceThread, DOCUMENT_ACCEPT_HEADER_VALUE, FetchResponseMsg,
-    Metadata, ReferrerPolicy, fetch_async, set_default_accept_language,
+    Metadata, ReferrerPolicy, cancel_and_forget_async_fetch, fetch_async,
+    set_default_accept_language,
 };
 use script_bindings::inheritance::Castable;
 use script_traits::{DocumentActivity, NewPipelineInfo, WebViewState};
 use servo_base::cross_process_instant::CrossProcessInstant;
+use servo_base::generic_channel::{self, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_constellation_traits::{
-    LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
-    TargetSnapshotParams,
+    ContinuedResponse, LoadData, LoadOrigin, NavigationHistoryBehavior, NavigationKey,
+    ScriptToConstellationMessage, TargetSnapshotParams,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use url::Position;
@@ -40,6 +42,7 @@ use url::Position;
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::csp::parse_csp_list_from_metadata;
 use crate::dom::document::AbortReason;
 use crate::dom::element::Element;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
@@ -56,6 +59,11 @@ pub struct NavigationListener {
     // Whether or not results are sent to the main thread. After a redirect results are no longer sent,
     // as the main thread has already started a new request.
     send_results_to_main_thread: Cell<bool>,
+    core_resource_thread: CoreResourceThread,
+    /// Whether the pipeline was already created for a sandboxed document.
+    is_sandboxed: bool,
+    /// Once the response turned out to be sandboxed: where its messages go instead.
+    sandboxed_response_sender: RefCell<Option<GenericSender<FetchResponseMsg>>>,
 }
 
 impl NavigationListener {
@@ -66,21 +74,22 @@ impl NavigationListener {
     pub fn new(
         request_builder: RequestBuilder,
         main_thread_sender: Sender<MainThreadScriptMsg>,
+        core_resource_thread: CoreResourceThread,
+        is_sandboxed: bool,
     ) -> NavigationListener {
         NavigationListener {
             request_builder,
             main_thread_sender,
             send_results_to_main_thread: Cell::new(true),
+            core_resource_thread,
+            is_sandboxed,
+            sandboxed_response_sender: Default::default(),
         }
     }
 
-    pub fn initiate_fetch(
-        self,
-        core_resource_thread: &CoreResourceThread,
-        response_init: Option<ResponseInit>,
-    ) {
+    pub fn initiate_fetch(self, response_init: Option<ResponseInit>) {
         fetch_async(
-            core_resource_thread,
+            &self.core_resource_thread.clone(),
             self.request_builder.clone(),
             response_init,
             self.into_callback(),
@@ -94,15 +103,39 @@ impl NavigationListener {
             return;
         }
 
-        // If this is a redirect, don't send any more message after this one.
-        if Self::http_redirect_metadata(&message).is_some() {
-            self.send_results_to_main_thread.set(false);
-        }
-
         let pipeline_id = self
             .request_builder
             .pipeline_id
             .expect("Navigation should always have an associated Pipeline");
+
+        // If this is a redirect, don't send any more message after this one.
+        if Self::http_redirect_metadata(&message).is_some() {
+            self.send_results_to_main_thread.set(false);
+        } else if let Some(url) = self.sandboxed_response_url(&message) &&
+            let Some((sender, receiver)) = generic_channel::channel()
+        {
+            *self.sandboxed_response_sender.borrow_mut() = Some(sender);
+            let _ =
+                self.main_thread_sender
+                    .send(MainThreadScriptMsg::SandboxedNavigationResponse {
+                        pipeline_id,
+                        url,
+                        receiver,
+                    });
+        }
+
+        if let Some(sender) = &*self.sandboxed_response_sender.borrow() {
+            if sender.send(message).is_err() {
+                // Nobody is interested in the document any more.
+                self.send_results_to_main_thread.set(false);
+                cancel_and_forget_async_fetch(
+                    vec![self.request_builder.id],
+                    &self.core_resource_thread,
+                );
+            }
+            return;
+        }
+
         let result = self
             .main_thread_sender
             .send(MainThreadScriptMsg::NavigationResponse {
@@ -116,6 +149,22 @@ impl NavigationListener {
                 pipeline_id
             );
         }
+    }
+
+    /// The URL of the response if `message` is its start and it sandboxes the document, unlike
+    /// the pipeline.
+    fn sandboxed_response_url(&self, message: &FetchResponseMsg) -> Option<ServoUrl> {
+        if self.is_sandboxed {
+            return None;
+        }
+        let FetchResponseMsg::ProcessResponse(_, Ok(metadata)) = message else {
+            return None;
+        };
+        let metadata = metadata.metadata();
+        parse_csp_list_from_metadata(&metadata.headers)?
+            .get_sandboxing_flag_set_for_document()?
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
+            .then(|| metadata.final_url.clone())
     }
 
     pub(crate) fn http_redirect_metadata(message: &FetchResponseMsg) -> Option<&Metadata> {
@@ -186,6 +235,14 @@ pub(crate) struct InProgressLoad {
     pub(crate) target_snapshot_params: TargetSnapshotParams,
     /// Name of this iframe, if any
     pub(crate) frame_name: Option<String>,
+    /// Needed to move this load to another pipeline.
+    #[no_trace]
+    pub(crate) navigation_key: NavigationKey,
+    /// Whether a redirect turned the request into a `GET`.
+    pub(crate) became_get: bool,
+    /// The response that this load goes on from, if another pipeline started it.
+    #[no_trace]
+    pub(crate) continued_response: Option<ContinuedResponse>,
 }
 
 impl InProgressLoad {
@@ -194,7 +251,14 @@ impl InProgressLoad {
         new_pipeline_info: NewPipelineInfo,
         webview_state: Rc<WebViewState>,
     ) -> InProgressLoad {
-        let url = new_pipeline_info.load_data.url.clone();
+        let (url_list, continued_response) = match new_pipeline_info.continued_navigation {
+            Some(navigation) => (navigation.url_list, Some(navigation.response)),
+            None => {
+                let url = new_pipeline_info.load_data.url.clone();
+                let url = UrlWithBlobClaim::from_url_without_having_claimed_blob(url);
+                (vec![url], None)
+            },
+        };
 
         InProgressLoad {
             pipeline_id: new_pipeline_info.new_pipeline_id,
@@ -208,11 +272,63 @@ impl InProgressLoad {
             navigation_start: CrossProcessInstant::now(),
             controller: Default::default(),
             load_data: new_pipeline_info.load_data,
-            url_list: vec![UrlWithBlobClaim::from_url_without_having_claimed_blob(url)],
+            url_list,
             user_content_manager_id: new_pipeline_info.user_content_manager_id,
             target_snapshot_params: new_pipeline_info.target_snapshot_params,
             frame_name: new_pipeline_info.frame_name,
+            navigation_key: new_pipeline_info.navigation_key,
+            became_get: false,
+            continued_response,
         }
+    }
+
+    /// Whether the document is sandboxed whatever its response says.
+    fn is_sandboxed(&self) -> bool {
+        self.load_data
+            .creation_sandboxing_flag_set
+            .union(self.target_snapshot_params.sandboxing_flags)
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
+    }
+
+    /// Request the document, or what `redirect` redirects to.
+    pub(crate) fn fetch(
+        &mut self,
+        redirect: Option<(ResponseInit, ReferrerPolicy)>,
+        core_resource_thread: &CoreResourceThread,
+        main_thread_sender: Sender<MainThreadScriptMsg>,
+    ) {
+        let mut request_builder = self.request_builder();
+        let response_init = redirect.map(|(response, referrer_policy)| {
+            request_builder.referrer = response
+                .referrer
+                .clone()
+                .map(Referrer::ReferrerUrl)
+                .unwrap_or(Referrer::NoReferrer);
+            request_builder.referrer_policy = referrer_policy;
+            request_builder.origin = request_builder
+                .client
+                .as_ref()
+                .expect("Must have a client during redirect")
+                .origin
+                .clone();
+            // This fetch applies the redirect to the request itself. Later ones need to know.
+            if let Some(Ok(location)) = &response.location_url {
+                self.became_get |=
+                    self.load_data
+                        .redirected(response.status_code, &response.url, location);
+            }
+            response
+        });
+
+        self.controller =
+            FetchController::new(request_builder.id, false, core_resource_thread.clone());
+        NavigationListener::new(
+            request_builder,
+            main_thread_sender,
+            core_resource_thread.clone(),
+            self.is_sandboxed(),
+        )
+        .initiate_fetch(response_init);
     }
 
     pub(crate) fn webview_id(&self) -> WebViewId {

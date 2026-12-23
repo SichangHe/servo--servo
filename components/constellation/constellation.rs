@@ -121,7 +121,7 @@ use embedder_traits::{
 use euclid::default::Size2D as UntypedSize2D;
 use fonts::SystemFontServiceProxy;
 use ipc_channel::router::ROUTER;
-use isolation_core::{LoopKey, PartitionKey, loop_key};
+use isolation_core::{DocumentSite, LoopKey, NavigationMove, PartitionKey, loop_key};
 use keyboard_types::{Key, KeyState, Modifiers, NamedKey};
 use layout_api::{LayoutFactory, ScriptThreadFactory};
 use log::{debug, error, info, trace, warn};
@@ -164,11 +164,12 @@ use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
 use servo_config::{opts, pref};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
-    EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
-    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
-    PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
-    ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
-    ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+    ContinuedNavigation, ContinuedResponse, EmbedderToConstellationMessage, HistoryTraversalSource,
+    IFrameLoadInfo, IFrameLoadInfoWithData, IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg,
+    MovedNavigation, NavigationHistoryBehavior, NavigationKey, PaintMetricEvent, PortMessageTask,
+    PortTransferInfo, RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
+    ScriptToConstellationMessage, ScrollStateUpdate, ServiceWorkerAlgorithm,
+    ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
     SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
     UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
@@ -1123,6 +1124,7 @@ where
     fn get_event_loop_for_new_pipeline(
         &self,
         load_data: &LoadData,
+        sandboxed: bool,
         webview_id: WebViewId,
         parent_pipeline_id: Option<PipelineId>,
         key: &Option<LoopKey<Host>>,
@@ -1131,10 +1133,7 @@ where
         site: &Option<Host>,
     ) -> Option<Rc<EventLoop>> {
         // Never reuse an existing EventLoop when requesting a sandboxed origin.
-        if load_data
-            .creation_sandboxing_flag_set
-            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
-        {
+        if sandboxed {
             return None;
         }
 
@@ -1176,14 +1175,12 @@ where
         webview_id: WebViewId,
         parent_pipeline_id: Option<PipelineId>,
         load_data: &LoadData,
+        sandboxed: bool,
         is_private: bool,
         top_site: &Option<Host>,
         site: &Option<Host>,
     ) -> Result<Rc<EventLoop>, SendError> {
-        let key_site = if load_data
-            .creation_sandboxing_flag_set
-            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
-        {
+        let key_site = if sandboxed {
             None
         } else if self.split_event_loops {
             // Unlike the URL's, this is also set for about:blank and about:srcdoc.
@@ -1195,6 +1192,7 @@ where
 
         if let Some(event_loop) = self.get_event_loop_for_new_pipeline(
             load_data,
+            sandboxed,
             webview_id,
             parent_pipeline_id,
             &key,
@@ -1230,6 +1228,7 @@ where
         is_private: bool,
         target_snapshot_params: TargetSnapshotParams,
         name: Option<String>,
+        continued_navigation: Option<(DocumentSite<Host>, ContinuedNavigation)>,
     ) {
         if self.shutting_down {
             return;
@@ -1245,21 +1244,26 @@ where
         };
 
         // Partition of the new pipeline: (site of the top-level document, own site).
-        let site = if load_data
+        let sandboxed = load_data
             .creation_sandboxing_flag_set
-            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
-        {
-            None
-        } else if load_data.url.as_str() == "about:blank" ||
-            load_data.url.as_str() == "about:srcdoc"
-        {
-            // Same origin as the creator, so same site (as in event loop selection).
-            parent_pipeline_id
-                .or(load_data.creator_pipeline_id)
-                .and_then(|creator| self.pipeline_partition(creator)?.site)
-        } else {
-            registered_domain_name(&load_data.url)
+            .union(target_snapshot_params.sandboxing_flags)
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+        let (document_site, continued_navigation) = match continued_navigation {
+            Some((document_site, navigation)) => (document_site, Some(navigation)),
+            None => {
+                // Same origin as the creator, so same site (as in event loop selection).
+                let inherits = matches!(load_data.url.as_str(), "about:blank" | "about:srcdoc");
+                let creator = parent_pipeline_id
+                    .or(load_data.creator_pipeline_id)
+                    .filter(|_| inherits);
+                let creator_site =
+                    creator.and_then(|creator| self.pipeline_partition(creator)?.site);
+                let url_site = registered_domain_name(&load_data.url);
+                let site = DocumentSite::new(sandboxed, inherits, creator_site, url_site);
+                (site, None)
+            },
         };
+        let site = document_site.granted().cloned();
         let top_site = match parent_pipeline_id {
             None => site.clone(),
             Some(parent) => self
@@ -1270,6 +1274,7 @@ where
             webview_id,
             parent_pipeline_id,
             &load_data,
+            sandboxed,
             is_private,
             &top_site,
             &site,
@@ -1312,8 +1317,16 @@ where
             frame_name: name,
             resource_threads,
             storage_threads,
+            navigation_key: NavigationKey::new(),
+            continued_navigation,
         };
-        let pipeline = match Pipeline::spawn(new_pipeline_info, event_loop, self, webview_hidden) {
+        let pipeline = match Pipeline::spawn(
+            new_pipeline_info,
+            event_loop,
+            self,
+            webview_hidden,
+            document_site,
+        ) {
             Ok(pipeline) => pipeline,
             Err(error) => return self.handle_send_error(new_pipeline_id, error),
         };
@@ -2142,13 +2155,22 @@ where
                 self.handle_activate_document_msg(webview_id, source_pipeline_id);
             },
             // Update pipeline url after redirections
-            ScriptToConstellationMessage::SetFinalUrl(final_url) => {
+            ScriptToConstellationMessage::SetFinalUrl(final_url, became_get) => {
                 // The script may have finished loading after we already started shutting down.
-                if let Some(ref mut pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
-                    pipeline.url = final_url;
-                } else {
-                    warn!("constellation got set final url message for dead pipeline");
+                if !self.pipeline_may_claim_url(source_pipeline_id, &final_url) {
+                    // The document must not be shown: there is no pending change for it then.
+                    return self.handle_abort_load_url_msg(webview_id, source_pipeline_id);
                 }
+                if let Some(ref mut pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                    if became_get {
+                        pipeline.load_data.become_get();
+                    }
+                    pipeline.load_data.url = final_url.clone();
+                    pipeline.url = final_url;
+                }
+            },
+            ScriptToConstellationMessage::MoveNavigation(moved) => {
+                self.handle_move_navigation_msg(source_pipeline_id, *moved);
             },
             ScriptToConstellationMessage::PostMessage {
                 target: browsing_context_id,
@@ -3722,6 +3744,7 @@ where
             is_private,
             TargetSnapshotParams::default(),
             None,
+            None,
         );
 
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
@@ -3992,6 +4015,7 @@ where
             is_private,
             TargetSnapshotParams::default(),
             None,
+            None,
         );
 
         self.system_font_service
@@ -4194,6 +4218,7 @@ where
             is_private,
             target_snapshot_params,
             name,
+            None,
         );
 
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
@@ -4257,6 +4282,15 @@ where
                 },
             };
 
+        // The document uses the channels of its parent (see `ScriptThread::threads_for`).
+        let parent_site = self
+            .pipeline_partition(parent_pipeline_id)
+            .and_then(|partition| partition.site);
+        let document_site = DocumentSite::new(false, true, parent_site, None);
+        if !document_site.admits_url(&registered_domain_name(&load_info.load_data.url)) {
+            return error!("{parent_pipeline_id}: New iframe is not about:blank");
+        }
+
         let webview_hidden = self
             .webviews
             .get(&webview_id)
@@ -4271,6 +4305,7 @@ where
             self.paint_proxy.clone(),
             webview_hidden,
             load_info.load_data,
+            document_site,
         );
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
@@ -4314,6 +4349,12 @@ where
         let site = self
             .pipeline_partition(opener_pipeline_id)
             .and_then(|partition| partition.site);
+        let document_site = DocumentSite::new(false, true, site.clone(), None);
+        if !document_site.admits_url(&registered_domain_name(&load_data.url)) {
+            error!("{opener_pipeline_id}: New auxiliary WebView is not about:blank");
+            let _ = response_sender.send(None);
+            return;
+        }
         if let Some(opener) = self.pipelines.get(&opener_pipeline_id) &&
             !opener
                 .event_loop
@@ -4384,6 +4425,7 @@ where
             // followup message will arrive to the Constellation to hide it.
             false, /* hidden */
             load_data,
+            document_site,
         );
         self.grant_net_partition(&script_sender, None);
         self.grant_web_storage(&script_sender, new_webview_id, None);
@@ -4974,6 +5016,7 @@ where
                     is_private,
                     target_snapshot_params,
                     None,
+                    None,
                 );
 
                 if let Some(webview) = self.webviews.get_mut(&webview_id) {
@@ -4993,6 +5036,164 @@ where
                 Some(new_pipeline_id)
             },
         }
+    }
+
+    /// Whether the event loop of a pipeline may say that its document has `url`: only one of
+    /// the site that the pipeline was created for.
+    fn pipeline_may_claim_url(&self, pipeline_id: PipelineId, url: &ServoUrl) -> bool {
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            warn!("{pipeline_id}: Got a URL after closure");
+            return false;
+        };
+        let admitted = pipeline
+            .document_site
+            .admits_url(&registered_domain_name(url));
+        if !admitted {
+            error!("{pipeline_id}: Refused a URL of another site");
+        }
+        admitted
+    }
+
+    /// The response of a navigation showed that its document may not run in the pipeline that
+    /// sent the request: a redirect to another site, or a sandboxed document. A new pipeline,
+    /// in the event loop and with the channels of the right site, takes over from the response,
+    /// so no request is sent twice.
+    ///
+    /// Except for the response, everything comes from what the constellation knows about the
+    /// navigation, not from the event loop.
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_move_navigation_msg(&mut self, pipeline_id: PipelineId, moved: MovedNavigation) {
+        let MovedNavigation {
+            key,
+            became_get,
+            navigation,
+        } = moved;
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return warn!("{pipeline_id}: Navigation moved after closure");
+        };
+        let Some(known) = pipeline
+            .navigation
+            .as_ref()
+            .filter(|known| known.key == key)
+        else {
+            return error!("{pipeline_id}: Navigation moved without the right key");
+        };
+        let webview_id = pipeline.webview_id;
+        let browsing_context_id = pipeline.browsing_context_id;
+        if !self
+            .webviews
+            .get(&webview_id)
+            .is_some_and(|webview| webview.pipeline_is_pending(pipeline_id))
+        {
+            // Superseded by another navigation, or already done.
+            return;
+        }
+
+        // The pipeline can only have requested URLs of its own site itself.
+        let known_urls = known.url_list.iter().map(|url| url.url());
+        let chain_is_valid = navigation.url_list.len() >= known.url_list.len() &&
+            navigation
+                .url_list
+                .iter()
+                .map(|url| url.url())
+                .zip(known_urls)
+                .all(|(claimed, known)| claimed == known) &&
+            navigation.url_list[known.url_list.len()..]
+                .iter()
+                .all(|url| self.pipeline_may_claim_url(pipeline_id, &url.url()));
+
+        // What later requests of this navigation look like, and what this one does.
+        let mut next_load_data = pipeline.load_data.clone();
+        if became_get {
+            next_load_data.become_get();
+        }
+        let mut load_data = next_load_data.clone();
+        let mut target_snapshot_params = known.target_snapshot_params;
+        let site_move = match &navigation.response {
+            ContinuedResponse::Redirect(response, _) => match &response.location_url {
+                Some(Ok(location)) if matches!(location.scheme(), "http" | "https") => {
+                    next_load_data.redirected(response.status_code, &response.url, location);
+                    next_load_data.url = location.clone();
+                    load_data.url = location.clone();
+                    Some(NavigationMove::Redirect {
+                        from: registered_domain_name(&response.url),
+                        to: registered_domain_name(location),
+                    })
+                },
+                _ => None,
+            },
+            ContinuedResponse::Sandboxed(url, _) => {
+                // The document is opaque even if the handed over headers do not say so.
+                target_snapshot_params.sandboxing_flags |=
+                    SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG;
+                Some(NavigationMove::SandboxedResponse {
+                    from: registered_domain_name(url),
+                })
+            },
+        };
+        let document_site = site_move
+            .filter(|_| chain_is_valid)
+            .and_then(|site_move| pipeline.document_site.after_move(site_move));
+        let Some(document_site) = document_site else {
+            error!("{pipeline_id}: Refused to move a navigation");
+            return self.handle_abort_load_url_msg(webview_id, pipeline_id);
+        };
+
+        let opener = pipeline.opener;
+        let is_private = pipeline.event_loop.is_private();
+        let frame_name = known.frame_name.clone();
+        let new_pipeline_id = PipelineId::new();
+        let Some(change) = self
+            .webviews
+            .get_mut(&webview_id)
+            .and_then(|webview| webview.move_pending_change(pipeline_id, new_pipeline_id))
+        else {
+            return;
+        };
+        let (viewport_details, parent_pipeline_id) =
+            match self.browsing_contexts.get(&browsing_context_id) {
+                Some(context) => (context.viewport_details, context.parent_pipeline_id),
+                None => (
+                    change.viewport_details,
+                    change
+                        .new_browsing_context_info
+                        .as_ref()
+                        .and_then(|info| info.parent_pipeline_id),
+                ),
+            };
+
+        // The iframe element waits for the document of the old pipeline.
+        if let Some(parent_pipeline_id) = parent_pipeline_id {
+            self.send_message_to_pipeline(
+                parent_pipeline_id,
+                ScriptThreadMessage::MoveIframeNavigation {
+                    parent: parent_pipeline_id,
+                    browsing_context_id,
+                    old_pipeline_id: pipeline_id,
+                    new_pipeline_id,
+                },
+                "Navigation of iframe moved after closure",
+            );
+        }
+
+        self.new_pipeline(
+            new_pipeline_id,
+            browsing_context_id,
+            webview_id,
+            parent_pipeline_id,
+            opener,
+            viewport_details,
+            load_data,
+            is_private,
+            target_snapshot_params,
+            frame_name,
+            Some((document_site, navigation)),
+        );
+        if let Some(pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
+            // Going back to the document must not repeat a `POST` that the redirect ended.
+            pipeline.load_data = next_load_data;
+        }
+        self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -5067,6 +5268,9 @@ where
         new_url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
     ) {
+        if !self.pipeline_may_claim_url(pipeline_id, &new_url) {
+            return;
+        }
         let (webview_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
             Some(pipeline) => {
                 let old_url = replace(&mut pipeline.url, new_url.clone());
@@ -5456,6 +5660,7 @@ where
                     // a discarded document properly.
                     TargetSnapshotParams::default(),
                     None,
+                    None,
                 );
 
                 let webview = self
@@ -5579,6 +5784,9 @@ where
         history_state_id: HistoryStateId,
         url: ServoUrl,
     ) {
+        if !self.pipeline_may_claim_url(pipeline_id, &url) {
+            return;
+        }
         let (webview_id, old_state_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
             Some(pipeline) => {
                 let old_history_state_id = pipeline.history_state_id;
@@ -5616,6 +5824,9 @@ where
         history_state_id: HistoryStateId,
         url: ServoUrl,
     ) {
+        if !self.pipeline_may_claim_url(pipeline_id, &url) {
+            return;
+        }
         let webview_id = match self.pipelines.get_mut(&pipeline_id) {
             Some(pipeline) => {
                 pipeline.history_state_id = Some(history_state_id);
