@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::{Receiver, unbounded};
-use embedder_traits::{EmbedderControlId, FilePickerRequest};
+use embedder_traits::{EmbedderControlId, EmbedderMsg, FilePickerRequest, ViewportDetails};
+use euclid::default::Size2D;
+use http::Method;
 use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::filemanager_thread::FileManagerThreadMsg;
@@ -28,22 +30,29 @@ use profile_traits::generic_callback::GenericCallback as ProfiledCallback;
 use profile_traits::mem::{MemoryReportResult, ProfilerMsg};
 use script_traits::{NewPipelineInfo, ScriptThreadMessage};
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::{GenericCallback, GenericSend};
-use servo_base::id::{PipelineId, ScriptEventLoopId};
+use servo_base::generic_channel::{self, GenericCallback, GenericSend};
+use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId};
+use servo_canvas_traits::canvas::{CanvasCommand, CanvasId};
+#[cfg(feature = "webgl")]
+use servo_canvas_traits::webgl::{WebGLCommand, WebGLContextId, WebGLMsg};
 use servo_constellation_traits::{
     ContinuedNavigation, ContinuedResponse, IFrameLoad, IFrameLoadInfo, IFrameLoadInfoWithData,
-    LoadData, LoadOrigin, MovedNavigation, NavigationHistoryBehavior, ScriptToConstellationChan,
-    ScriptToConstellationMessage as Message, TargetSnapshotParams,
+    LoadData, LoadOrigin, MovedNavigation, NavigationHistoryBehavior, NavigationKey,
+    ScriptToConstellationChan, ScriptToConstellationMessage as Message, TargetSnapshotParams,
 };
-use servo_url::ServoUrl;
+use servo_url::{MutableOrigin, ServoUrl};
 use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
 use storage_traits::client_storage::{
     ClientStorageThreadHandle, ClientStorageThreadMessage, StorageIdentifier, StorageType,
 };
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 use storage_traits::webstorage_thread::WebStorageType;
+use webrender_api::ImageKey;
 
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::testing::forged_messages::parse_pipeline_id;
+#[cfg(feature = "webgl")]
+use crate::dom::webglrenderingcontext::capture_webgl_backtrace;
 use crate::dom::window::Window;
 
 /// How long to wait for an answer to an attack: a refused one can get none.
@@ -55,12 +64,71 @@ thread_local! {
     /// Say that the next document of this event loop is redirected to this URL.
     static REDIRECT_NEXT: RefCell<Option<(ScriptToConstellationChan, ServoUrl)>> =
         const { RefCell::new(None) };
+    /// Replace the next navigation of an iframe by the document in it with one to this URL.
+    static REWRITE_NEXT: RefCell<Option<Rewrite>> = const { RefCell::new(None) };
+}
+
+struct Rewrite {
+    chan: ScriptToConstellationChan,
+    url: ServoUrl,
+    /// The document in the iframe.
+    victim: PipelineId,
+    viewport_details: ViewportDetails,
+}
+
+impl Rewrite {
+    fn send(self, parent: PipelineId, iframe: BrowsingContextId, key: NavigationKey) {
+        let send = |load| {
+            let load_info = IFrameLoadInfoWithData {
+                info: IFrameLoadInfo {
+                    parent_pipeline_id: parent,
+                    browsing_context_id: iframe,
+                    webview_id: self.chan.webview_id,
+                    new_pipeline_id: PipelineId::new(),
+                    is_private: false,
+                    inherited_secure_context: None,
+                    history_handling: NavigationHistoryBehavior::Push,
+                    target_snapshot_params: TargetSnapshotParams::default(),
+                    name: None,
+                },
+                load,
+                old_pipeline_id: Some(self.victim),
+                viewport_details: self.viewport_details,
+            };
+            let _ = self.chan.send(Message::ScriptLoadedURLInIFrame(load_info));
+        };
+        // As if the document in the iframe wanted this.
+        let origin = MutableOrigin::new(self.url.origin()).snapshot();
+        let mut load_data = LoadData::new(
+            LoadOrigin::Script(origin),
+            self.url.clone(),
+            None,
+            Some(self.victim),
+            Referrer::NoReferrer,
+            ReferrerPolicy::NoReferrer,
+            None,
+            None,
+            HashSet::new(),
+            false,
+            SandboxingFlagSet::empty(),
+        );
+        load_data.method = Method::POST;
+        send(IFrameLoad::Own(Box::new(load_data)));
+        // Do what was asked, but twice. Later, this event loop does it once more.
+        send(IFrameLoad::Relayed(key));
+        send(IFrameLoad::Relayed(key));
+    }
 }
 
 static MEMORY_REPORT: Mutex<String> = Mutex::new(String::new());
 
 /// Called for every message from the constellation.
 pub(crate) fn note_message(message: &ScriptThreadMessage) {
+    if let ScriptThreadMessage::NavigateIframe(parent, iframe, key, _) = message &&
+        let Some(rewrite) = REWRITE_NEXT.with_borrow_mut(Option::take)
+    {
+        rewrite.send(*parent, *iframe, *key);
+    }
     let note = match message {
         ScriptThreadMessage::NavigateIframe(..) => format!("navigate {message:?}"),
         ScriptThreadMessage::PostMessage { data, .. } => {
@@ -372,6 +440,93 @@ pub(super) fn run(
             });
             let message = ProfilerMsg::Report(callback.unwrap());
             global.mem_profiler_chan().send(message);
+            String::new()
+        },
+        // `argument`: the document in an iframe of this one.
+        "rewrite-next-navigation" => {
+            REWRITE_NEXT.set(Some(Rewrite {
+                chan: chan.clone(),
+                url,
+                victim: parse_pipeline_id(argument).expect("not a pipeline id"),
+                viewport_details: window.viewport_details(),
+            }));
+            String::new()
+        },
+
+        // The first pixels of all 2D canvases, which have small numbers.
+        "read-canvases" => {
+            let (sender, answer) = generic_channel::channel().unwrap();
+            let _ = chan.send(Message::CreateCanvasPaintThread(Size2D::new(1, 1), sender));
+            let (canvases, CanvasId(own)) = answer.recv().unwrap().expect("no canvas");
+            let pixels = (0..=own).filter_map(|id| {
+                let (sender, answer) = generic_channel::channel()?;
+                let command = CanvasCommand::GetImageData(None, sender);
+                let _ = canvases.send((CanvasId(id), command));
+                let snapshot = answer.recv().ok()?;
+                Some(format!("{:?}", snapshot.data().get(..4)?))
+            });
+            pixels.collect::<Vec<_>>().join("\n")
+        },
+        // The same for WebGL contexts.
+        #[cfg(feature = "webgl")]
+        "read-webgl" => {
+            let contexts = window.webgl_chan().expect("no WebGL");
+            let pixels = (0..16).filter_map(|id| {
+                let (sender, answer) = generic_channel::channel()?;
+                const RGBA: u32 = 0x1908;
+                const UNSIGNED_BYTE: u32 = 0x1401;
+                let area = euclid::rect(0, 0, 1, 1);
+                let _ = contexts.0.send(WebGLMsg::WebGLCommand(
+                    WebGLContextId(id),
+                    WebGLCommand::ReadPixels(area, RGBA, UNSIGNED_BYTE, sender),
+                    capture_webgl_backtrace(),
+                ));
+                Some(format!("{:?}", answer.recv().ok()?.0.get(..4)?))
+            });
+            pixels.collect::<Vec<_>>().join("\n")
+        },
+        // Show nothing for the document that is `argument`. First say that it is that of a new
+        // iframe, because an event loop may use the ids of those at once.
+        "blank-document" => {
+            let victim = parse_pipeline_id(argument).expect("not a pipeline id");
+            let load_info = IFrameLoadInfoWithData {
+                info: IFrameLoadInfo {
+                    parent_pipeline_id: chan.pipeline_id,
+                    browsing_context_id: BrowsingContextId::new(),
+                    webview_id: chan.webview_id,
+                    new_pipeline_id: victim,
+                    is_private: false,
+                    inherited_secure_context: None,
+                    history_handling: NavigationHistoryBehavior::Push,
+                    target_snapshot_params: TargetSnapshotParams::default(),
+                    name: None,
+                },
+                load: IFrameLoad::Own(Box::new(load_data(own_origin))),
+                old_pipeline_id: None,
+                viewport_details: window.viewport_details(),
+            };
+            let _ = chan.send(Message::ScriptNewIFrame(load_info));
+            let paint = window.paint_api();
+            paint.send_initial_transaction(window.webview_id(), victim.into());
+            paint.generate_frame(vec![window.webview_id().into()]);
+            String::new()
+        },
+        // Delete all images that Paint has, which have small numbers.
+        "delete-images" => {
+            let paint = window.paint_api();
+            let ImageKey(namespace, own) = paint
+                .generate_image_key_blocking(window.webview_id())
+                .expect("no image key");
+            for id in 0..own {
+                paint.delete_image(ImageKey(namespace, id));
+            }
+            paint.generate_frame(vec![window.webview_id().into()]);
+            own.to_string()
+        },
+        "page-title" => {
+            let title = Some(argument.to_owned());
+            let message = EmbedderMsg::ChangePageTitle(window.webview_id(), title);
+            window.send_to_embedder(message);
             String::new()
         },
         "memory-report-result" => MEMORY_REPORT.lock().unwrap().clone(),

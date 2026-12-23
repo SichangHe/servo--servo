@@ -42,7 +42,7 @@ use servo_url::{Host, ImmutableOrigin, ServoUrl};
 
 use super::Constellation;
 use crate::known_load::{Author, KnownLoad, content_of_script_load};
-use crate::script_scope::ScriptScope;
+use crate::script_scope::{ScriptScope, ScriptScopes};
 
 /// A message and the sender whose channel it arrived on; `None` when that channel closed.
 pub(super) type StampedScriptMessage = (
@@ -76,7 +76,7 @@ pub(super) struct ScriptMessageState {
         (WebViewId, BrowsingContextId),
     >,
     /// What the senders may name in messages to other threads than the constellation.
-    scopes: HashMap<ScriptEventLoopId, ScriptScope>,
+    scopes: ScriptScopes,
     ports: PortHolders<ScriptEventLoopId, MessagePortId>,
     port_routers: FxHashMap<MessagePortRouterId, ScriptEventLoopId>,
     broadcast_routers: FxHashMap<BroadcastChannelRouterId, ScriptEventLoopId>,
@@ -237,15 +237,26 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     /// Make a sender whose messages are stamped with `id`. It runs in the thread that sends, so
     /// messages of different senders arrive in the order in which they were sent.
     fn stamped_script_sender(
-        &self,
+        &mut self,
         id: ScriptEventLoopId,
     ) -> Result<ScriptToConstellationSender, SendError> {
         let end = ChannelEnd {
             id,
             constellation: self.script_sender.clone(),
         };
+        let scope = self.add_script_scope(id);
         GenericCallback::new(move |message| match message {
             Ok(message) => {
+                if let (webview_id, _, ScriptToConstellationMessage::ScriptNewIFrame(load_info)) =
+                    &message
+                {
+                    let info = &load_info.info;
+                    scope.expect_pipeline(
+                        info.new_pipeline_id,
+                        *webview_id,
+                        info.browsing_context_id,
+                    );
+                }
                 let _ = end.constellation.send((end.id, Some(message)));
             },
             Err(error) => error!("Deserialization failed ({error})."),
@@ -268,16 +279,11 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
 
     /// The scope for the other senders of a new script event loop or workers.
     pub(crate) fn add_script_scope(&mut self, id: ScriptEventLoopId) -> ScriptScope {
-        let scopes = &mut self.script_messages.scopes;
-        scopes.entry(id).or_default().clone()
+        self.script_messages.scopes.add(id)
     }
 
     pub(crate) fn script_scope(&self, id: ScriptEventLoopId) -> ScriptScope {
-        self.script_messages
-            .scopes
-            .get(&id)
-            .cloned()
-            .unwrap_or_default()
+        self.script_messages.scopes.get(id)
     }
 
     /// The sender that all shared or all service workers of one manager use.
@@ -292,7 +298,6 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             error!("Workers {id:?} already exist");
         }
         state.worker_origins.insert(id, origin);
-        self.add_script_scope(id);
         Ok(sender)
     }
 
@@ -343,8 +348,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         );
         if !added {
             error!("{pipeline_id}: Pipeline already exists");
-        } else if let Some(scope) = self.script_messages.scopes.get(&event_loop) {
-            scope.add_pipeline(pipeline_id, webview_id, browsing_context_id);
+        } else {
+            let scopes = &self.script_messages.scopes;
+            scopes.add_pipeline(event_loop, pipeline_id, webview_id, browsing_context_id);
         }
         added
     }
@@ -607,7 +613,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         }
         let state = &mut self.script_messages;
         state.senders.forget(sender);
-        state.scopes.remove(&sender);
+        state.scopes.remove(sender);
         state.screen_wake_locks.remove(&sender);
         state.worker_origins.remove(&sender);
         state.service_worker_clients.remove(&sender);

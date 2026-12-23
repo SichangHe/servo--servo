@@ -79,6 +79,10 @@ impl WebViewDelegate for Delegate {
         self.popups.borrow_mut().push(popup);
     }
 
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        webview.paint();
+    }
+
     fn notify_crashed(&self, _: WebView, _: String, _: Option<String>) {
         self.crashes.set(self.crashes.get() + 1);
     }
@@ -278,8 +282,10 @@ impl Browser {
         );
         let popup = self.delegate.popups.borrow().last().cloned().unwrap();
         // The WebView can report the new URL while the initial about:blank is still active.
+        // In between, there can be no document.
         self.wait_for("popup", || {
-            self.eval(&popup, "document.URL + document.readyState") == format!("{url}complete")
+            self.evaluate_now(&popup, "document.URL + document.readyState") ==
+                Ok(JSValue::String(format!("{url}complete")))
         });
         popup
     }
@@ -1424,4 +1430,203 @@ by_default_and_split!(
     memory_report,
     memory_report_is_refused,
     memory_report_is_refused_when_split
+);
+
+/// The page around an iframe of another site must not change where the iframe goes, or repeat
+/// it. The event loop of that page is asked to pass such navigations on.
+fn rewritten_navigations(split: bool) {
+    let browser = Browser::with_attacks(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    let victim = browser.eval_in(page, "frames[0]", "new TestBinding().pipelineId");
+    let attack = browser.attack("rewrite-next-navigation", "b.test/forged", &victim);
+    browser.eval(page, &attack);
+    browser.requests();
+    browser.eval_in(
+        page,
+        "frames[0]",
+        "(() => {
+            const form = document.createElement('form');
+            form.method = 'post';
+            form.action = '/next';
+            document.body.append(form);
+            form.submit();
+        })()",
+    );
+    browser.wait_for("navigation", || {
+        !browser.requests.lock().unwrap().is_empty()
+    });
+    browser.settle();
+    assert_eq!(browser.requests(), ["POST b.test/next [] 0"]);
+    browser.finish();
+}
+
+by_default_and_split!(
+    rewritten_navigations,
+    rewritten_navigations_are_refused,
+    rewritten_navigations_are_refused_when_split
+);
+
+/// What is drawn on canvases of another site in the same tab.
+fn canvases_of_other_sites(split: bool) {
+    let browser = Browser::with_attacks(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    let has_webgl = browser.eval(
+        page,
+        "(() => {
+            const context = document.createElement('canvas').getContext('2d');
+            context.fillStyle = 'rgb(0, 255, 0)';
+            context.fillRect(0, 0, 300, 150);
+            const gl = document.createElement('canvas')
+                .getContext('webgl', { preserveDrawingBuffer: true });
+            if (!gl) return false;
+            gl.clearColor(0, 1, 0, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            // This also has the commands so far sent.
+            context.getImageData(0, 0, 1, 1);
+            window.contexts = [context, gl];
+            return true;
+        })()",
+    );
+    let green = "[0, 255, 0, 255]";
+    let mut kinds = vec!["read-canvases"];
+    if has_webgl == "true" {
+        kinds.push("read-webgl");
+    } else {
+        eprintln!("No WebGL here, so that part is not tested");
+    }
+    for kind in kinds {
+        let attack = browser.attack(kind, "b.test/", "");
+        let own = browser.eval(page, &attack);
+        assert!(own.contains(green), "{kind} does not work: {own}");
+        let read = browser.eval_in(page, "frames[0]", &attack);
+        assert!(!read.contains(green), "{kind}: {read}");
+    }
+    browser.finish();
+}
+
+by_default_and_split!(
+    canvases_of_other_sites,
+    canvases_of_other_sites_are_hidden,
+    canvases_of_other_sites_are_hidden_when_split
+);
+
+/// An iframe of another site must not change what the user sees of the page around it.
+fn display_of_other_sites(split: bool) {
+    let browser = Browser::with_attacks(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    browser.eval(
+        page,
+        "(() => {
+            document.body.style.background = 'rgb(0, 0, 255)';
+            const canvas = document.createElement('canvas');
+            document.body.prepend(canvas);
+            const context = canvas.getContext('2d');
+            context.fillStyle = 'rgb(0, 255, 0)';
+            context.fillRect(0, 0, 300, 150);
+        })()",
+    );
+    let screenshot = || {
+        let result = Rc::new(RefCell::new(None));
+        let callback_result = result.clone();
+        page.take_screenshot(None, move |image| {
+            *callback_result.borrow_mut() = Some(image.expect("no screenshot").into_raw());
+        });
+        browser.wait_for("screenshot", || result.borrow().is_some());
+        result.take().unwrap()
+    };
+    let count = |image: &[u8], color: [u8; 4]| {
+        image
+            .chunks_exact(4)
+            .filter(|pixel| **pixel == color)
+            .count()
+    };
+    let before = screenshot();
+    for color in [[0, 0, 255, 255], [0, 255, 0, 255]] {
+        assert!(count(&before, color) > 1000, "{color:?} is missing");
+    }
+
+    let victim = browser.eval(page, "new TestBinding().pipelineId");
+    let mut failures = Vec::new();
+    for kind in ["page-title", "delete-images", "blank-document"] {
+        let attack = browser.attack(kind, "b.test/", &victim);
+        browser.eval_in(page, "frames[0]", &attack);
+        browser.settle();
+        if page.page_title().as_deref() != Some("page") {
+            failures.push(format!("{kind} changed the title"));
+        }
+        if screenshot() != before {
+            failures.push(format!("{kind} changed the picture"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    browser.finish();
+}
+
+by_default_and_split!(
+    display_of_other_sites,
+    display_of_other_sites_is_unchanged,
+    display_of_other_sites_is_unchanged_when_split
+);
+
+/// What one document of an event loop writes, the next one to ask sees: requests of different
+/// documents are not reordered on the way to the network thread.
+fn cookies_of_frames_in_order(split: bool) {
+    let browser = Browser::new(split, "a.test", "/embed/a.test");
+    let missed = browser.eval(
+        &browser.webview,
+        "(() => {
+            let missed = 0;
+            for (let i = 0; i < 2000; i++) {
+                frames[0].document.cookie = `x=${i}`;
+                if (document.cookie !== `x=${i}`) missed++;
+            }
+            return missed;
+        })()",
+    );
+    assert_eq!(missed, "0");
+    browser.finish();
+}
+
+by_default_and_split!(
+    cookies_of_frames_in_order,
+    cookies_of_frames_are_in_order,
+    cookies_of_frames_are_in_order_when_split
+);
+
+/// Documents need no threads of their own.
+#[cfg(target_os = "linux")]
+fn threads_of_iframes(split: bool) {
+    let browser = Browser::new(split, "a.test", "/");
+    let page = &browser.webview;
+    let add_iframes = |total: usize| {
+        let script = format!(
+            "(() => {{
+                window.loaded ||= 0;
+                for (let i = document.querySelectorAll('iframe').length; i < {total}; i++) {{
+                    const iframe = document.createElement('iframe');
+                    iframe.src = '/frame';
+                    iframe.onload = () => loaded++;
+                    document.body.append(iframe);
+                }}
+            }})()"
+        );
+        browser.eval(page, &script);
+        browser.wait_for("iframes", || {
+            browser.evaluate_now(page, "String(window.loaded)") ==
+                Ok(JSValue::String(total.to_string()))
+        });
+        std::fs::read_dir("/proc/self/task").unwrap().count()
+    };
+    // The first ones can fill thread pools.
+    let before = add_iframes(20);
+    let after = add_iframes(80);
+    assert!(after < before + 30, "from {before} to {after} threads");
+    browser.finish();
+}
+
+#[cfg(target_os = "linux")]
+by_default_and_split!(
+    threads_of_iframes,
+    iframes_have_no_threads,
+    iframes_have_no_threads_when_split
 );

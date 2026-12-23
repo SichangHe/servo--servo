@@ -18,14 +18,14 @@ use devtools_traits::ScriptToDevtoolsControlMsg;
 use embedder_traits::{EmbedderMsg, ScriptToEmbedderChan};
 use fonts_traits::{SystemFontServiceMessage, SystemFontServiceProxySender};
 use log::{error, warn};
-use paint_api::{CrossProcessPaintApi, ImageUpdate, PaintMessage};
+use paint_api::{CrossProcessPaintApi, ImageUpdate, PaintMessage, PipelineExitSource};
 use parking_lot::Mutex;
 use profile_traits::time;
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(feature = "devtools")]
 use servo_base::generic_channel::GenericCallback;
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId, WebViewId};
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
 use servo_canvas_traits::canvas::{CanvasCommand, CanvasId, CanvasMsg};
@@ -40,6 +40,9 @@ use webrender_api::{FontInstanceKey, FontKey, ImageKey};
 #[derive(Default)]
 struct Owned {
     pipelines: FxHashMap<PipelineId, (WebViewId, BrowsingContextId)>,
+    /// Initial documents of new iframes, which the event loop makes before the constellation
+    /// hears of them. See [`ScriptScope::expect_pipeline`].
+    new_pipelines: FxHashMap<PipelineId, (WebViewId, BrowsingContextId)>,
     images: FxHashSet<ImageKey>,
     fonts: FxHashSet<FontKey>,
     font_instances: FxHashSet<FontInstanceKey>,
@@ -61,13 +64,19 @@ impl Owned {
             .any(|(webview, context)| *webview == id && *context == id)
     }
 
+    fn context_of(&self, id: PipelineId) -> Option<&(WebViewId, BrowsingContextId)> {
+        self.pipelines
+            .get(&id)
+            .or_else(|| self.new_pipelines.get(&id))
+    }
+
+    #[cfg(feature = "devtools")]
     fn pipeline(&self, id: PipelineId) -> bool {
-        self.pipelines.contains_key(&id)
+        self.context_of(id).is_some()
     }
 
     fn pipeline_in(&self, webview_id: WebViewId, id: PipelineId) -> bool {
-        self.pipelines
-            .get(&id)
+        self.context_of(id)
             .is_some_and(|(webview, _)| *webview == webview_id)
     }
 
@@ -162,6 +171,9 @@ impl Owned {
             },
             PaintMessage::ScrollViewportByDelta(webview, _) |
             PaintMessage::Viewport(webview, _) => self.top_level(*webview),
+            PaintMessage::PipelineExited(webview, pipeline, source) => {
+                *source == PipelineExitSource::Script && self.pipeline_in(*webview, *pipeline)
+            },
             // The latter gives the event loop a new key.
             PaintMessage::GenerateFrame(_) | PaintMessage::GenerateImageKey(..) => true,
             PaintMessage::UpdateImages(_, updates) => self.may_update_images(updates),
@@ -180,7 +192,6 @@ impl Owned {
             PaintMessage::SetFrameTreeForWebView(..) |
             PaintMessage::SetThrottled(..) |
             PaintMessage::NewWebRenderFrameReady(..) |
-            PaintMessage::PipelineExited(..) |
             PaintMessage::GenerateFontKeys(..) |
             PaintMessage::AddSystemFont(..) |
             PaintMessage::CollectMemoryReport(..) |
@@ -239,7 +250,7 @@ impl Owned {
         use ScriptToDevtoolsControlMsg as Message;
         match message {
             Message::NewGlobal((context, pipeline, _, webview), ..) => {
-                self.pipelines.get(pipeline) == Some(&(*webview, *context))
+                self.context_of(*pipeline) == Some(&(*webview, *context))
             },
             Message::Navigate(context, _) => self.context(*context),
             Message::ConsoleAPI(pipeline, ..) |
@@ -260,19 +271,89 @@ impl Owned {
     }
 }
 
+/// The ids that the constellation has assigned to any event loop.
+#[derive(Default)]
+struct Assigned {
+    pipelines: FxHashSet<PipelineId>,
+    contexts: FxHashSet<BrowsingContextId>,
+}
+
+/// The scopes of all event loops.
+#[derive(Default)]
+pub(crate) struct ScriptScopes {
+    scopes: FxHashMap<ScriptEventLoopId, ScriptScope>,
+    assigned: Arc<Mutex<Assigned>>,
+}
+
+impl ScriptScopes {
+    pub(crate) fn add(&mut self, id: ScriptEventLoopId) -> ScriptScope {
+        let assigned = &self.assigned;
+        let new = || ScriptScope(Default::default(), assigned.clone());
+        self.scopes.entry(id).or_insert_with(new).clone()
+    }
+
+    /// If there is none any more, one that owns nothing.
+    pub(crate) fn get(&self, id: ScriptEventLoopId) -> ScriptScope {
+        let new = || ScriptScope(Default::default(), self.assigned.clone());
+        self.scopes.get(&id).cloned().unwrap_or_else(new)
+    }
+
+    pub(crate) fn remove(&mut self, id: ScriptEventLoopId) {
+        let Some(scope) = self.scopes.remove(&id) else {
+            return;
+        };
+        let mut assigned = self.assigned.lock();
+        for pipeline_id in scope.0.lock().pipelines.keys() {
+            assigned.pipelines.remove(pipeline_id);
+        }
+    }
+
+    /// From now on, `pipeline_id` belongs to event loop `id`, whichever expected it.
+    pub(crate) fn add_pipeline(
+        &self,
+        id: ScriptEventLoopId,
+        pipeline_id: PipelineId,
+        webview_id: WebViewId,
+        browsing_context_id: BrowsingContextId,
+    ) {
+        let mut assigned = self.assigned.lock();
+        assigned.pipelines.insert(pipeline_id);
+        assigned.contexts.insert(browsing_context_id);
+        for (scope_id, scope) in &self.scopes {
+            let mut owned = scope.0.lock();
+            owned.new_pipelines.remove(&pipeline_id);
+            if *scope_id == id {
+                let context = (webview_id, browsing_context_id);
+                owned.pipelines.insert(pipeline_id, context);
+            }
+        }
+    }
+}
+
 /// What belongs to one script event loop, or to the shared or service workers of one origin.
-#[derive(Clone, Default)]
-pub(crate) struct ScriptScope(Arc<Mutex<Owned>>);
+#[derive(Clone)]
+pub(crate) struct ScriptScope(Arc<Mutex<Owned>>, Arc<Mutex<Assigned>>);
 
 impl ScriptScope {
-    pub(crate) fn add_pipeline(
+    /// The event loop is about to tell the constellation that it made the initial document of a
+    /// new iframe, and starts to use other senders for it at once. Runs in the event loop's
+    /// thread. The constellation may still refuse, or already have given the id to another event
+    /// loop. Until it assigns the id, no other site has anything under it.
+    pub(crate) fn expect_pipeline(
         &self,
         pipeline_id: PipelineId,
         webview_id: WebViewId,
         browsing_context_id: BrowsingContextId,
     ) {
-        let context = (webview_id, browsing_context_id);
-        self.0.lock().pipelines.insert(pipeline_id, context);
+        let assigned = self.1.lock();
+        let mut owned = self.0.lock();
+        if !assigned.pipelines.contains(&pipeline_id) &&
+            !assigned.contexts.contains(&browsing_context_id) &&
+            owned.webview(webview_id)
+        {
+            let context = (webview_id, browsing_context_id);
+            owned.new_pipelines.insert(pipeline_id, context);
+        }
     }
 
     pub(crate) fn add_images(&self, keys: &[ImageKey]) {

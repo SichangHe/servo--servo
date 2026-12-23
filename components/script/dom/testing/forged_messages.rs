@@ -38,7 +38,7 @@ pub(super) enum Source {
 }
 
 /// `(namespace,index)`, as in the `Debug` output of a [`PipelineId`].
-fn parse_pipeline_id(id: &str) -> Option<PipelineId> {
+pub(super) fn parse_pipeline_id(id: &str) -> Option<PipelineId> {
     let (namespace, index) = id.strip_prefix('(')?.strip_suffix(')')?.split_once(',')?;
     Some(PipelineId {
         namespace_id: PipelineNamespaceId(namespace.parse().ok()?),
