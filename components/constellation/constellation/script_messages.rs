@@ -210,8 +210,8 @@ pub(super) fn refuse_script_message(message: ScriptToConstellationMessage) {
             request.reply.send(SharedWorkerClientMessage::Error)
         },
         Message::ServiceWorkerAlgorithm(algorithm) => match algorithm {
-            ServiceWorkerAlgorithm::StartRegister(job)
-            | ServiceWorkerAlgorithm::Unregister(job) => {
+            ServiceWorkerAlgorithm::StartRegister(job) |
+            ServiceWorkerAlgorithm::Unregister(job) => {
                 job.client
                     .send(ServiceWorkerAlgorithmResult::Job(JobResult::RejectPromise(
                         JobError::SecurityError,
@@ -459,8 +459,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     /// Whether the document of `source` wants to load itself again, and is an about:srcdoc one.
     /// Only the parent may send the text of these, but the constellation has it.
     fn reloads_srcdoc(&self, source: PipelineId, load_data: &LoadData) -> bool {
-        load_data.url.as_str() == "about:srcdoc"
-            && self.pipelines.get(&source).is_some_and(|pipeline| {
+        load_data.url.as_str() == "about:srcdoc" &&
+            self.pipelines.get(&source).is_some_and(|pipeline| {
                 pipeline.url.as_str() == "about:srcdoc" && pipeline.load_data.author().is_some()
             })
     }
@@ -557,16 +557,16 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         if acquire {
             *held += 1;
             self.screen_wake_lock_count += 1;
-            if self.screen_wake_lock_count == 1
-                && let Err(error) = self.wake_lock_provider.acquire(type_)
+            if self.screen_wake_lock_count == 1 &&
+                let Err(error) = self.wake_lock_provider.acquire(type_)
             {
                 warn!("Failed to acquire screen wake lock: {error}");
             }
         } else if *held > 0 {
             *held -= 1;
             self.screen_wake_lock_count -= 1;
-            if self.screen_wake_lock_count == 0
-                && let Err(error) = self.wake_lock_provider.release(type_)
+            if self.screen_wake_lock_count == 0 &&
+                let Err(error) = self.wake_lock_provider.release(type_)
             {
                 warn!("Failed to release screen wake lock: {error}");
             }
@@ -711,8 +711,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let reads_files = self.pipeline_reads_files(source);
         match content_of_script_load(load_data, target, reads_files) {
             // The other fields are not used.
-            None if matches!(target, LoadTarget::Itself)
-                && self.reloads_srcdoc(source, load_data) =>
+            None if matches!(target, LoadTarget::Itself) &&
+                self.reloads_srcdoc(source, load_data) =>
             {
                 return;
             },
@@ -722,10 +722,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 None => Claim::Fact(false),
             }),
             Some(
-                LoadContent::Requested
-                | LoadContent::Creator
-                | LoadContent::Parent
-                | LoadContent::Blocked,
+                LoadContent::Requested |
+                LoadContent::Creator |
+                LoadContent::Parent |
+                LoadContent::Blocked,
             ) => {},
         }
         if let Some(creator) = load_data.creator_pipeline_id {
@@ -789,32 +789,32 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let mut claims = Vec::new();
         match message {
             // These are about the source only, or need no source.
-            Message::RegisterInterest(..)
-            | Message::UnregisterInterest(..)
-            | Message::ChangeRunningAnimationsState(..)
-            | Message::CreateCanvasPaintThread(..)
-            | Message::LoadFinished { .. }
-            | Message::AbortLoadUrl
-            | Message::JointSessionHistoryLength(..)
-            | Message::ActivateDocument
-            | Message::DiscardDocument
-            | Message::PipelineExited
-            | Message::RespondToScreenshotReadinessRequest(..)
-            | Message::AcquireWakeLock(..)
-            | Message::ReleaseWakeLock(..)
-            | Message::AddTupleToUpgradeInsecureNavigationsSet(..)
-            | Message::LogEntry(..)
-            | Message::RequestPipelineNamespace(..) => {},
+            Message::RegisterInterest(..) |
+            Message::UnregisterInterest(..) |
+            Message::ChangeRunningAnimationsState(..) |
+            Message::CreateCanvasPaintThread(..) |
+            Message::LoadFinished { .. } |
+            Message::AbortLoadUrl |
+            Message::JointSessionHistoryLength(..) |
+            Message::ActivateDocument |
+            Message::DiscardDocument |
+            Message::PipelineExited |
+            Message::RespondToScreenshotReadinessRequest(..) |
+            Message::AcquireWakeLock(..) |
+            Message::ReleaseWakeLock(..) |
+            Message::AddTupleToUpgradeInsecureNavigationsSet(..) |
+            Message::LogEntry(..) |
+            Message::RequestPipelineNamespace(..) => {},
             #[cfg(feature = "webgpu")]
             Message::RequestAdapter(..) | Message::GetWebGPUChan(..) => {},
 
             // These also name a URL of the source document, which their handlers check against
             // its site (`pipeline_may_claim_url`) or origin, or a key that only the event loop
             // of the source knows.
-            Message::NavigatedToFragment(..)
-            | Message::SetFinalUrl(..)
-            | Message::BroadcastStorageEvent(..)
-            | Message::MoveNavigation(..) => {},
+            Message::NavigatedToFragment(..) |
+            Message::SetFinalUrl(..) |
+            Message::BroadcastStorageEvent(..) |
+            Message::MoveNavigation(..) => {},
             Message::PushHistoryState(id, _) | Message::ReplaceHistoryState(id, _) => {
                 // Another event loop may have made up the current id, before a reload.
                 let is_current = self
@@ -839,23 +839,23 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 claims.push(self.may_use_ports(sender, &shipped_ports(message)));
                 claims.push(self.may_use_ports(sender, [&request.connection_id]));
             },
-            Message::ServiceWorkerStateUpdateDone(_, pipeline_id)
-            | Message::TitleChanged(pipeline_id, _)
-            | Message::MediaSessionEvent(pipeline_id, _) => {
+            Message::ServiceWorkerStateUpdateDone(_, pipeline_id) |
+            Message::TitleChanged(pipeline_id, _) |
+            Message::MediaSessionEvent(pipeline_id, _) => {
                 claims.push(Claim::Pipeline(*pipeline_id));
             },
             Message::ServiceWorkerAlgorithm(algorithm) => {
                 let storage_key = match algorithm {
-                    ServiceWorkerAlgorithm::StartRegister(job)
-                    | ServiceWorkerAlgorithm::Unregister(job) => &job.storage_key,
+                    ServiceWorkerAlgorithm::StartRegister(job) |
+                    ServiceWorkerAlgorithm::Unregister(job) => &job.storage_key,
                     ServiceWorkerAlgorithm::MatchServiceWorkerRegistration {
                         storage_key, ..
                     } => storage_key,
                 };
                 claims.push(Claim::ExactOrigin(storage_key.clone()));
                 match algorithm {
-                    ServiceWorkerAlgorithm::StartRegister(job)
-                    | ServiceWorkerAlgorithm::Unregister(job) => {
+                    ServiceWorkerAlgorithm::StartRegister(job) |
+                    ServiceWorkerAlgorithm::Unregister(job) => {
                         claims.push(Claim::Fact(job.scope_url.origin() == job.storage_key));
                         claims.push(Claim::Fact(job.script_url.origin() == job.storage_key));
                         claims.push(Claim::Url(registered_domain_name(&job.referrer)));
@@ -924,9 +924,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 claims.push(Claim::New(router.namespace_id));
                 claims.push(Claim::ExactOrigin(origin.clone()));
             },
-            Message::RemoveBroadcastChannelRouter(router, origin)
-            | Message::NewBroadcastChannelNameInRouter(router, _, origin)
-            | Message::RemoveBroadcastChannelNameInRouter(router, _, origin) => {
+            Message::RemoveBroadcastChannelRouter(router, origin) |
+            Message::NewBroadcastChannelNameInRouter(router, _, origin) |
+            Message::RemoveBroadcastChannelNameInRouter(router, _, origin) => {
                 claims.push(self.owns_broadcast_router(*router));
                 claims.push(Claim::ExactOrigin(origin.clone()));
             },
@@ -937,9 +937,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 claims.push(Claim::Fact(ports_in(&message.data).is_empty()));
             },
 
-            Message::RegisterWorkerAnimationFrameProvider(worker, _)
-            | Message::UnregisterWorkerAnimationFrameProvider(worker)
-            | Message::ChangeWorkerAnimationFrameProviderState(worker, _) => {
+            Message::RegisterWorkerAnimationFrameProvider(worker, _) |
+            Message::UnregisterWorkerAnimationFrameProvider(worker) |
+            Message::ChangeWorkerAnimationFrameProviderState(worker, _) => {
                 claims.push(self.owns_animating_worker(*worker));
             },
 
@@ -948,16 +948,16 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     claims.push(self.owns_child(*child));
                 }
             },
-            Message::FocusRemoteBrowsingContext(target, _)
-            | Message::GetTopForBrowsingContext(target, _)
-            | Message::GetChildBrowsingContextCount(target, _)
-            | Message::GetChildBrowsingContextId(target, _, _) => {
+            Message::FocusRemoteBrowsingContext(target, _) |
+            Message::GetTopForBrowsingContext(target, _) |
+            Message::GetChildBrowsingContextCount(target, _) |
+            Message::GetChildBrowsingContextId(target, _, _) => {
                 claims.push(self.reach_browsing_context(*target));
             },
-            Message::GetBrowsingContextInfo(target, _)
-            | Message::GetDocumentOrigin(target, _)
-            | Message::IsCurrentlyFullyActive(target, _)
-            | Message::GetDocumentOriginDetails(target, _) => {
+            Message::GetBrowsingContextInfo(target, _) |
+            Message::GetDocumentOrigin(target, _) |
+            Message::IsCurrentlyFullyActive(target, _) |
+            Message::GetDocumentOriginDetails(target, _) => {
                 claims.push(self.reach_pipeline(*target));
             },
 
@@ -1043,10 +1043,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             // Same condition as `ServoInternals::is_servo_internal`.
             Message::ReportMemory(..) | Message::TriggerGarbageCollection => {
                 claims.push(Claim::Fact(
-                    pref!(expose_servointernals_globally)
-                        || self.pipelines.get(&source).is_some_and(|pipeline| {
-                            (pipeline.url.scheme() == "about" && pipeline.url.path() == "memory")
-                                || self.privileged_urls.contains(&pipeline.url)
+                    pref!(expose_servointernals_globally) ||
+                        self.pipelines.get(&source).is_some_and(|pipeline| {
+                            (pipeline.url.scheme() == "about" && pipeline.url.path() == "memory") ||
+                                self.privileged_urls.contains(&pipeline.url)
                         }),
                 ));
             },
@@ -1162,21 +1162,21 @@ fn message_class(message: &ScriptToConstellationMessage) -> MessageClass {
     use ScriptToConstellationMessage as Message;
     match message {
         Message::LogEntry(..) | Message::RequestPipelineNamespace(..) => MessageClass::Sourceless,
-        Message::CompleteMessagePortTransfer(..)
-        | Message::MessagePortTransferResult(..)
-        | Message::NewMessagePort(..)
-        | Message::NewMessagePortRouter(..)
-        | Message::RemoveMessagePortRouter(..)
-        | Message::RerouteMessagePort(..)
-        | Message::MessagePortShipped(..)
-        | Message::EntanglePorts(..)
-        | Message::DisentanglePorts(..)
-        | Message::NewBroadcastChannelRouter(..)
-        | Message::RemoveBroadcastChannelRouter(..)
-        | Message::NewBroadcastChannelNameInRouter(..)
-        | Message::RemoveBroadcastChannelNameInRouter(..)
-        | Message::ScheduleBroadcast(..)
-        | Message::CreateCanvasPaintThread(..) => MessageClass::AnySender,
+        Message::CompleteMessagePortTransfer(..) |
+        Message::MessagePortTransferResult(..) |
+        Message::NewMessagePort(..) |
+        Message::NewMessagePortRouter(..) |
+        Message::RemoveMessagePortRouter(..) |
+        Message::RerouteMessagePort(..) |
+        Message::MessagePortShipped(..) |
+        Message::EntanglePorts(..) |
+        Message::DisentanglePorts(..) |
+        Message::NewBroadcastChannelRouter(..) |
+        Message::RemoveBroadcastChannelRouter(..) |
+        Message::NewBroadcastChannelNameInRouter(..) |
+        Message::RemoveBroadcastChannelNameInRouter(..) |
+        Message::ScheduleBroadcast(..) |
+        Message::CreateCanvasPaintThread(..) => MessageClass::AnySender,
         #[cfg(feature = "webgpu")]
         Message::RequestAdapter(..) | Message::GetWebGPUChan(..) => MessageClass::AnySender,
         _ => MessageClass::Documents,
