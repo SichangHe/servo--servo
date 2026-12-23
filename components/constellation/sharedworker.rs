@@ -77,6 +77,7 @@ impl SharedWorkerUnprivilegedContent {
         let lifeline = GenericCallback::new(move |_| {
             let _keep_alive = &exit;
         })?;
+        let scope = constellation.script_scope(id);
         let content = Self {
             #[cfg(feature = "multiprocess")]
             opts: (*opts::get()).clone(),
@@ -84,8 +85,9 @@ impl SharedWorkerUnprivilegedContent {
             prefs: Box::new(prefs::get().clone()),
             senders: SharedWorkerManagerSenders {
                 resource_threads,
-                paint_api: constellation.paint_proxy.cross_process_paint_api.clone(),
-                system_font_service_sender: constellation.system_font_service.to_sender(),
+                paint_api: scope.paint(&constellation.paint_proxy.cross_process_paint_api),
+                system_font_service_sender: scope
+                    .fonts(constellation.system_font_service.to_sender()),
                 receiver,
                 namespace_request_sender: constellation.namespace_ipc_sender.clone(),
                 lifeline,

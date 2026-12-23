@@ -492,6 +492,7 @@ impl Paint {
             },
             PaintMessage::SendDisplayList {
                 webview_id,
+                pipeline_id,
                 display_list_descriptor,
                 display_list_info_receiver,
                 display_list_data_receiver,
@@ -499,6 +500,7 @@ impl Paint {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
                     painter.handle_new_display_list(
                         webview_id,
+                        pipeline_id,
                         display_list_descriptor,
                         display_list_info_receiver,
                         display_list_data_receiver,

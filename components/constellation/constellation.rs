@@ -290,8 +290,13 @@ pub(crate) struct BrowsingContextGroup {
 
     /// The set of all WebGPU channels in this BrowsingContextGroup.
     #[cfg(feature = "webgpu")]
-    webgpus: HashMap<Host, WebGPU>,
+    webgpus: HashMap<WebGPUOwner, WebGPU>,
 }
+
+/// The documents that share a GPU thread: those that share an event loop because of their site, or
+/// a single opaque one. They can use the ids of each other's GPU objects.
+#[cfg(feature = "webgpu")]
+type WebGPUOwner = Result<LoopKey<Host>, PipelineId>;
 
 impl Drop for BrowsingContextGroup {
     fn drop(&mut self) {
@@ -1787,6 +1792,8 @@ where
             },
             EmbedderToConstellationMessage::SendImageKeysForPipeline(pipeline_id, image_keys) => {
                 if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
+                    self.script_scope(pipeline.event_loop.id())
+                        .add_images(&image_keys);
                     if pipeline
                         .event_loop
                         .send(ScriptThreadMessage::SendImageKeysBatch(
@@ -2235,7 +2242,7 @@ where
                 }
             },
             ScriptToConstellationMessage::CreateCanvasPaintThread(size, response_sender) => {
-                self.handle_create_canvas_paint_thread_msg(size, response_sender)
+                self.handle_create_canvas_paint_thread_msg(sender, size, response_sender)
             },
             ScriptToConstellationMessage::LogEntry(_, thread_name, entry) => {
                 self.handle_log_entry(Some(sender), thread_name, entry);
@@ -2398,6 +2405,7 @@ where
             #[cfg(feature = "webgpu")]
             ScriptToConstellationMessage::RequestAdapter(response_sender, options, ids) => self
                 .handle_wgpu_request(
+                    sender,
                     webview_id,
                     source_pipeline_id,
                     ScriptToConstellationMessage::RequestAdapter(response_sender, options, ids),
@@ -2405,6 +2413,7 @@ where
             #[cfg(feature = "webgpu")]
             ScriptToConstellationMessage::GetWebGPUChan(response_sender) => self
                 .handle_wgpu_request(
+                    sender,
                     webview_id,
                     source_pipeline_id,
                     ScriptToConstellationMessage::GetWebGPUChan(response_sender),
@@ -2669,13 +2678,17 @@ where
             warn!("{source_pipeline_id}: ScriptMsg from closed pipeline");
             return None;
         };
-        let Some(host) = registered_domain_name(&source_pipeline.url) else {
+        if registered_domain_name(&source_pipeline.url).is_none() {
             warn!("Invalid host url");
             return None;
-        };
+        }
+        // Not the site of the URL: the document can be sandboxed.
+        let partition = self.pipeline_partition(source_pipeline_id)?;
+        let owner = loop_key(self.split_event_loops, partition.top_site, partition.site)
+            .ok_or(source_pipeline_id);
 
         let mut browsing_context_group = browsing_context_group.borrow_mut();
-        match browsing_context_group.webgpus.entry(host) {
+        match browsing_context_group.webgpus.entry(owner) {
             Entry::Vacant(v) => start_webgpu_thread(
                 self.paint_proxy.cross_process_paint_api.clone(),
                 self.webrender_wgpu
@@ -2701,11 +2714,13 @@ where
     #[cfg(feature = "webgpu")]
     fn handle_wgpu_request(
         &mut self,
+        sender: ScriptEventLoopId,
         webview_id: WebViewId,
         source_pipeline_id: PipelineId,
         request: ScriptToConstellationMessage,
     ) {
         let webgpu_chan = self.webgpu_chan_for_pipeline(webview_id, source_pipeline_id);
+        let scope = self.script_scope(sender);
         match request {
             ScriptToConstellationMessage::RequestAdapter(response_sender, options, adapter_id) => {
                 match webgpu_chan {
@@ -2715,6 +2730,16 @@ where
                         }
                     },
                     Some(webgpu_chan) => {
+                        // The answer has a sender, too.
+                        let response_sender = response_sender.narrowed(move |mut response| {
+                            if let Some(Ok(adapter)) = &mut response {
+                                adapter.channel = scope.webgpu(&adapter.channel);
+                            }
+                            Some(response)
+                        });
+                        let Ok(response_sender) = response_sender else {
+                            return warn!("Failed to create a WebGPU channel");
+                        };
                         let adapter_request = WebGPURequest::RequestAdapter {
                             sender: response_sender,
                             options,
@@ -2727,6 +2752,7 @@ where
                 }
             },
             ScriptToConstellationMessage::GetWebGPUChan(response_sender) => {
+                let webgpu_chan = webgpu_chan.map(|webgpu| scope.webgpu(&webgpu));
                 if response_sender.send(webgpu_chan).is_err() {
                     warn!(
                         "{}: Failed to send WebGPU channel to pipeline",
@@ -3174,13 +3200,14 @@ where
                 };
                 self.public_resource_threads
                     .grant_event_loop(sw_loop, origin_registered_domain_name(&origin));
+                let scope = self.script_scope(sw_loop);
                 let sw_senders = SWManagerSenders {
                     constellation_sender: self.sw_manager_sender.clone(),
                     resource_threads: self.public_resource_threads.scoped_to(sw_loop),
                     own_sender: own_sender.clone(),
                     receiver,
-                    paint_api: self.paint_proxy.cross_process_paint_api.clone(),
-                    system_font_service_sender: self.system_font_service.to_sender(),
+                    paint_api: scope.paint(&self.paint_proxy.cross_process_paint_api),
+                    system_font_service_sender: scope.fonts(self.system_font_service.to_sender()),
                 };
 
                 #[cfg(feature = "multiprocess")]
@@ -6252,6 +6279,7 @@ where
     #[servo_tracing::instrument(skip_all)]
     fn handle_create_canvas_paint_thread_msg(
         &mut self,
+        creator: ScriptEventLoopId,
         size: UntypedSize2D<u64>,
         response_sender: GenericSender<Option<(GenericSender<CanvasMsg>, CanvasId)>>,
     ) {
@@ -6268,7 +6296,10 @@ where
             None
         } else {
             match canvas_data_receiver.recv() {
-                Ok(Some(canvas_id)) => Some((canvas_ipc_sender.clone(), canvas_id)),
+                Ok(Some(canvas_id)) => {
+                    let scope = self.script_scope(creator);
+                    Some((scope.canvas(canvas_id, canvas_ipc_sender), canvas_id))
+                },
                 Ok(None) => None,
                 Err(e) => {
                     warn!("Create canvas paint thread id response failed ({})", e);

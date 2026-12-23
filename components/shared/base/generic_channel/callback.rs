@@ -149,6 +149,22 @@ where
         Ok(generic_callback)
     }
 
+    /// A callback that calls this one with what `narrow` makes of a message, if anything. For
+    /// handing a callback to code that must not send everything.
+    pub fn narrowed<F>(&self, mut narrow: F) -> Result<Self, SendError>
+    where
+        F: FnMut(T) -> Option<T> + Send + 'static,
+    {
+        let original = self.clone();
+        Self::new(move |message| {
+            if let Ok(message) = message &&
+                let Some(message) = narrow(message)
+            {
+                let _ = original.send(message);
+            }
+        })
+    }
+
     /// Produces a GenericCallback and a channel. You can block on this channel for the result.
     pub fn new_blocking() -> Result<(Self, GenericReceiver<T>), SendError> {
         if use_ipc() {

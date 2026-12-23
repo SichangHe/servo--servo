@@ -1167,6 +1167,14 @@ impl ScriptToEmbedderChan {
         ScriptToEmbedderChan(embedder_callback)
     }
 
+    /// A channel that only passes on what `narrow` makes of a message, if anything.
+    pub fn narrowed<F>(&self, narrow: F) -> ScriptToEmbedderChan
+    where
+        F: FnMut(EmbedderMsg) -> Option<EmbedderMsg> + Send + 'static,
+    {
+        ScriptToEmbedderChan(self.0.narrowed(narrow).expect("Failed to create channel"))
+    }
+
     /// Send a message to and wake the Embedder
     pub fn send(&self, msg: EmbedderMsg) -> SendResult {
         self.0.send(msg)

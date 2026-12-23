@@ -128,6 +128,9 @@ pub enum PaintMessage {
     SendDisplayList {
         /// The [`WebViewId`] that this display list belongs to.
         webview_id: WebViewId,
+        /// The [`PipelineId`] that this display list belongs to, as in its
+        /// [`PaintDisplayListInfo`].
+        pipeline_id: PipelineId,
         /// A descriptor of this display list used to construct this display list from raw data.
         display_list_descriptor: BuiltDisplayListDescriptor,
         /// A [`GenericReceiver`] used to send the [`PaintDisplayListInfo`].
@@ -225,6 +228,15 @@ impl CrossProcessPaintApi {
     /// Create a new [`CrossProcessPaintApi`] struct.
     pub fn new(callback: GenericCallback<PaintMessage>) -> Self {
         CrossProcessPaintApi(callback)
+    }
+
+    /// An API that only passes on what `narrow` makes of a message, if anything.
+    pub fn narrowed<F>(&self, narrow: F) -> Self
+    where
+        F: FnMut(PaintMessage) -> Option<PaintMessage> + Send + 'static,
+    {
+        let callback = self.0.narrowed(narrow);
+        CrossProcessPaintApi(callback.expect("Failed to create channel"))
     }
 
     /// Create a new [`CrossProcessPaintApi`] struct that does not have a listener on the other
@@ -340,6 +352,7 @@ impl CrossProcessPaintApi {
             generic_channel::channel().unwrap();
         if let Err(e) = self.0.send(PaintMessage::SendDisplayList {
             webview_id,
+            pipeline_id: display_list_info.pipeline_id.into(),
             display_list_descriptor,
             display_list_info_receiver,
             display_list_data_receiver,

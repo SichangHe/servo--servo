@@ -69,6 +69,8 @@ impl EventLoop {
         let script_to_embedder_sender = ScriptToEmbedderChan::new(embedder_chan, eventloop_waker);
 
         let event_loop_id = ScriptEventLoopId::new();
+        // Everything that is sent to threads that serve all sites goes through this.
+        let scope = constellation.add_script_scope(event_loop_id);
         let pipeline_namespace_id = constellation.next_pipeline_namespace_id();
         let script_to_constellation_sender =
             constellation.add_script_event_loop(event_loop_id, pipeline_namespace_id)?;
@@ -93,26 +95,29 @@ impl EventLoop {
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
             script_to_constellation_sender,
-            script_to_embedder_sender,
+            script_to_embedder_sender: scope.embedder(&script_to_embedder_sender),
             namespace_request_sender: constellation.namespace_ipc_sender.clone(),
             #[cfg(feature = "devtools")]
-            devtools_server_sender: constellation.script_to_devtools_callback(),
+            devtools_server_sender: constellation
+                .script_to_devtools_callback()
+                .and_then(|callback| scope.devtools(&callback)),
             #[cfg(feature = "bluetooth")]
-            bluetooth_sender: constellation.bluetooth_ipc_sender.clone(),
-            system_font_service: constellation.system_font_service.to_sender(),
+            bluetooth_sender: scope.bluetooth(&constellation.bluetooth_ipc_sender),
+            system_font_service: scope.fonts(constellation.system_font_service.to_sender()),
             resource_threads,
             storage_threads,
-            time_profiler_sender: constellation.time_profiler_chan.clone(),
+            time_profiler_sender: scope.time_profiler(&constellation.time_profiler_chan),
             memory_profiler_sender: constellation.mem_profiler_chan.scoped_to(event_loop_id),
             constellation_to_script_sender: script_chan,
             constellation_to_script_receiver: script_port,
             pipeline_namespace_id,
-            cross_process_paint_api: constellation.paint_proxy.cross_process_paint_api.clone(),
+            cross_process_paint_api: scope
+                .paint(&constellation.paint_proxy.cross_process_paint_api),
             #[cfg(feature = "webgl")]
             webgl_chan: constellation
                 .webgl_threads
                 .as_ref()
-                .map(|threads| threads.pipeline()),
+                .map(|threads| scope.webgl(&threads.pipeline())),
             webxr_registry: constellation.webxr_registry.clone(),
             player_context: WindowGLContext::get(),
             privileged_urls: constellation.privileged_urls.clone(),

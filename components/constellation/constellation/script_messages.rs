@@ -42,6 +42,7 @@ use servo_url::{Host, ImmutableOrigin, ServoUrl};
 
 use super::Constellation;
 use crate::known_load::{Author, KnownLoad, content_of_script_load};
+use crate::script_scope::ScriptScope;
 
 /// A message and the sender whose channel it arrived on; `None` when that channel closed.
 pub(super) type StampedScriptMessage = (
@@ -74,6 +75,8 @@ pub(super) struct ScriptMessageState {
         PipelineNamespaceId,
         (WebViewId, BrowsingContextId),
     >,
+    /// What the senders may name in messages to other threads than the constellation.
+    scopes: HashMap<ScriptEventLoopId, ScriptScope>,
     ports: PortHolders<ScriptEventLoopId, MessagePortId>,
     port_routers: FxHashMap<MessagePortRouterId, ScriptEventLoopId>,
     broadcast_routers: FxHashMap<BroadcastChannelRouterId, ScriptEventLoopId>,
@@ -91,6 +94,7 @@ impl Default for ScriptMessageState {
     fn default() -> Self {
         Self {
             senders: ScriptSenders::new(),
+            scopes: Default::default(),
             ports: PortHolders::new(),
             port_routers: Default::default(),
             broadcast_routers: Default::default(),
@@ -262,6 +266,20 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         Ok(sender)
     }
 
+    /// The scope for the other senders of a new script event loop or workers.
+    pub(crate) fn add_script_scope(&mut self, id: ScriptEventLoopId) -> ScriptScope {
+        let scopes = &mut self.script_messages.scopes;
+        scopes.entry(id).or_default().clone()
+    }
+
+    pub(crate) fn script_scope(&self, id: ScriptEventLoopId) -> ScriptScope {
+        self.script_messages
+            .scopes
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// The sender that all shared or all service workers of one manager use.
     pub(super) fn add_worker_sender(
         &mut self,
@@ -274,6 +292,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             error!("Workers {id:?} already exist");
         }
         state.worker_origins.insert(id, origin);
+        self.add_script_scope(id);
         Ok(sender)
     }
 
@@ -324,6 +343,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         );
         if !added {
             error!("{pipeline_id}: Pipeline already exists");
+        } else if let Some(scope) = self.script_messages.scopes.get(&event_loop) {
+            scope.add_pipeline(pipeline_id, webview_id, browsing_context_id);
         }
         added
     }
@@ -586,6 +607,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         }
         let state = &mut self.script_messages;
         state.senders.forget(sender);
+        state.scopes.remove(&sender);
         state.screen_wake_locks.remove(&sender);
         state.worker_origins.remove(&sender);
         state.service_worker_clients.remove(&sender);

@@ -325,6 +325,24 @@ impl<U: Serialize + Send + 'static> GenericSender<U> {
         T: Serialize + for<'de> Deserialize<'de> + Send + 'static,
         F: Fn(T) -> U + Send + Sync + 'static,
     {
+        self.mapped(move |message| Some(stamp(message)), closed)
+    }
+
+    /// A sender that passes on to `self` what `narrow` makes of a message, if anything, as in
+    /// [`Self::stamped`]. For handing a sender to code that must not send everything.
+    pub fn narrowed<F>(&self, narrow: F) -> GenericSender<U>
+    where
+        U: for<'de> Deserialize<'de>,
+        F: Fn(U) -> Option<U> + Send + Sync + 'static,
+    {
+        self.mapped(narrow, None)
+    }
+
+    fn mapped<T, F>(&self, map: F, closed: Option<U>) -> GenericSender<T>
+    where
+        T: Serialize + for<'de> Deserialize<'de> + Send + 'static,
+        F: Fn(T) -> Option<U> + Send + Sync + 'static,
+    {
         let target = StampedTarget {
             sender: self.clone(),
             closed,
@@ -335,7 +353,11 @@ impl<U: Serialize + Send + 'static> GenericSender<U> {
             ROUTER.add_typed_route(
                 receiver,
                 Box::new(move |message| match message {
-                    Ok(message) => target.sender.send_or_warn(stamp(message)),
+                    Ok(message) => {
+                        if let Some(message) = map(message) {
+                            target.sender.send_or_warn(message)
+                        }
+                    },
                     Err(error) => log::warn!("Dropping a malformed message: {error}"),
                 }),
             );
@@ -344,7 +366,9 @@ impl<U: Serialize + Send + 'static> GenericSender<U> {
         // Only behind a lock because some messages are not `Sync`.
         let target = Mutex::new(target);
         GenericSender(GenericSenderVariants::Stamped(Arc::new(move |message| {
-            let message = stamp(message);
+            let Some(message) = map(message) else {
+                return Ok(());
+            };
             target.lock().sender.send(message)
         })))
     }
@@ -772,6 +796,20 @@ mod single_process_channel_tests {
         drop(tx);
         let received: Vec<(u32, u32)> = std::iter::from_fn(|| rx.recv().ok()).collect();
         assert_eq!(received, [(7, 1), (0, 2), (7, 3), (7, 0)]);
+    }
+
+    /// Refused messages are dropped, and the sender does not learn that.
+    #[test]
+    fn narrowed_sender() {
+        let (tx, rx) = new_generic_channel_crossbeam();
+        let narrowed = tx.narrowed(|number: u32| (number < 10).then_some(number * 2));
+        drop(tx);
+        for number in [1, 10, 2] {
+            narrowed.send(number).unwrap();
+        }
+        drop(narrowed);
+        let received: Vec<u32> = std::iter::from_fn(|| rx.recv().ok()).collect();
+        assert_eq!(received, [2, 4]);
     }
 
     #[test]

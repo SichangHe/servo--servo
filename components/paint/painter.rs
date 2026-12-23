@@ -1028,6 +1028,7 @@ impl Painter {
     pub(crate) fn handle_new_display_list(
         &mut self,
         webview_id: WebViewId,
+        pipeline_id: PipelineId,
         display_list_descriptor: BuiltDisplayListDescriptor,
         display_list_info_receiver: GenericReceiver<PaintDisplayListInfo>,
         display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
@@ -1035,6 +1036,10 @@ impl Painter {
         let Ok(display_list_info) = display_list_info_receiver.recv() else {
             return log::error!("Could not receive display list info");
         };
+        // The sender may only be allowed to paint the one that it announced.
+        if pipeline_id != display_list_info.pipeline_id.into() {
+            return log::error!("Refused a display list of another pipeline than {pipeline_id}");
+        }
         let Ok(display_list_data) = display_list_data_receiver.recv() else {
             return log::error!("Could not receive display list data");
         };

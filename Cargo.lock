@@ -8501,6 +8501,7 @@ dependencies = [
  "servo-devtools-traits",
  "servo-embedder-traits",
  "servo-fonts",
+ "servo-fonts-traits",
  "servo-isolation-core",
  "servo-layout-api",
  "servo-media-thread",
@@ -8517,6 +8518,7 @@ dependencies = [
  "servo-webxr-api",
  "stylo",
  "tracing",
+ "webrender_api",
 ]
 
 [[package]]

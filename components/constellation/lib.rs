@@ -23,6 +23,7 @@ mod process_manager;
 #[cfg(feature = "multiprocess")]
 mod sandboxing;
 mod screenshot_readiness_request;
+mod script_scope;
 mod serviceworker;
 mod session_history;
 mod sharedworker;

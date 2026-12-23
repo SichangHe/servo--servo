@@ -36,6 +36,7 @@ devtools_traits = { workspace = true, optional = true }
 embedder_traits = { workspace = true }
 euclid = { workspace = true }
 fonts = { workspace = true }
+fonts_traits = { workspace = true }
 http = { workspace = true }
 ipc-channel = { workspace = true }
 isolation_core = { workspace = true }
@@ -67,6 +68,7 @@ stylo = { workspace = true }
 tracing = { workspace = true, optional = true }
 webgpu = { workspace = true, optional = true }
 webgpu_traits = { workspace = true, optional = true }
+webrender_api = { workspace = true }
 webxr-api = { workspace = true }
 
 [target.'cfg(any(target_os="macos", all(not(target_os = "windows"), not(target_os = "ios"), not(target_os="android"), not(target_env="ohos"), not(target_arch="arm"), not(target_arch="aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"))))'.dependencies]
