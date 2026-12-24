@@ -497,9 +497,11 @@ pub(crate) fn navigate(
 ) {
     let document = window.Document();
 
-    // A navigable is sandboxed by itself, not by who navigates it. So a popup of a sandboxed
-    // document is sandboxed only if it got the flags when it was opened, which
-    // `allow-popups-to-escape-sandbox` prevents.
+    // Take the flags of the navigable, not those of the document that navigates it. A popup of
+    // a sandboxed document has them from when it was opened, unless
+    // `allow-popups-to-escape-sandbox` prevented that.
+    // TODO: `snapshot_target_snapshot_params` also passes on the flags that the current document
+    // of a top-level navigable got from its own CSP header, which the standard does not.
     // <https://html.spec.whatwg.org/multipage/#determining-the-creation-sandboxing-flags>
     load_data.creation_sandboxing_flag_set =
         document.creation_sandboxing_flag_set_considering_parent_iframe();
