@@ -2960,19 +2960,25 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, W: Copy, B: 
         ensures
             final(self).wf(),
             final(self).view() == old(self).view().after(LedgerStep::AddNamespace { sender, namespace }),
+            r == (!old(self).view().senders.namespaces.contains_key(namespace)
+                && (old(self).view().senders.loops.contains(sender)
+                    || old(self).view().senders.workers.contains_key(sender))),
     {
         proof { lemma_ledger_step_keeps_inv(old(self).view(), LedgerStep::AddNamespace { sender, namespace }); }
         self.senders.add_namespace(sender, namespace)
     }
 
-    /// The document of `pipeline` connected to `workers`. Returns where that document is.
+    /// The document of `pipeline` connected to `workers`. Returns where that document is. `None`,
+    /// and nothing changes, only if one of the two is not known.
     pub fn add_client(&mut self, workers: L, pipeline: P) -> (r: Option<PipelineHome<L, (W, B)>>)
         requires lawful_ledger::<L, P, N, S>(), old(self).wf(),
         ensures
             final(self).wf(),
             final(self).view() == old(self).view().after(LedgerStep::AddClient { workers, pipeline }),
-            r is Some ==> old(self).view().senders.homes.contains_key(pipeline)
-                && r.unwrap() == old(self).view().senders.homes[pipeline],
+            r == (if old(self).view().senders.homes.contains_key(pipeline)
+                && old(self).view().senders.workers.contains_key(workers) {
+                Some(old(self).view().senders.homes[pipeline])
+            } else { None }),
     {
         proof { lemma_ledger_step_keeps_inv(old(self).view(), LedgerStep::AddClient { workers, pipeline }); }
         let home = match self.senders.home(pipeline) {
