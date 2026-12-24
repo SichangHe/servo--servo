@@ -731,8 +731,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let reads_files = self.pipeline_reads_files(source);
         match content_of_script_load(load_data, target, reads_files) {
             // The other fields are not used.
-            None if matches!(target, LoadTarget::Itself) &&
-                self.reloads_srcdoc(source, load_data) =>
+            None | Some(LoadContent::Blocked)
+                if matches!(target, LoadTarget::Itself) &&
+                    self.reloads_srcdoc(source, load_data) =>
             {
                 return;
             },

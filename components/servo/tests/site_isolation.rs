@@ -1732,3 +1732,33 @@ fn popups_that_may_escape_sandbox() {
 fn popups_stay_sandboxed() {
     popups_of_sandboxed_iframe("allow-scripts allow-popups", false);
 }
+
+/// Only an iframe element can load about:srcdoc. Others get an opaque page, not that of the
+/// document around the iframe or their own, and the iframe gets its load event.
+fn navigation_to_srcdoc(split: bool) {
+    let browser = Browser::new(split, "a.test", "/embed/b.test");
+    let page = &browser.webview;
+    browser.eval(
+        page,
+        "(window.loads = 0, document.querySelector('iframe').onload = () => loads++)",
+    );
+    browser.eval_in(page, "frames[0]", "(location.href = 'about:srcdoc', 1)");
+    browser.wait_for("load event", || browser.eval(page, "loads") == "1");
+    let access = "(() => { try { return frames[0].document.URL } catch (e) { return e.name } })()";
+    assert_eq!(browser.eval(page, access), "SecurityError");
+
+    // The iframe itself still can, also after that.
+    browser.eval(
+        page,
+        "(document.querySelector('iframe').srcdoc = '<title>text</title>', 1)",
+    );
+    browser.wait_for("srcdoc", || browser.eval(page, "loads") == "2");
+    assert_eq!(browser.eval(page, "frames[0].document.title"), "text");
+    browser.finish();
+}
+
+by_default_and_split!(
+    navigation_to_srcdoc,
+    navigation_to_srcdoc_is_opaque,
+    navigation_to_srcdoc_is_opaque_when_split
+);

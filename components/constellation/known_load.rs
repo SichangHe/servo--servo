@@ -112,7 +112,15 @@ pub(crate) fn content_of_script_load(
     target: LoadTarget,
     reads_files: bool,
 ) -> Option<LoadContent> {
-    load_content(&load_request(data), target, reads_files)
+    let request = load_request(data);
+    let is_bare_srcdoc = matches!(request.url, LoadUrlKind::Srcdoc) &&
+        !(request.has_srcdoc || request.has_result || request.has_crash);
+    if is_bare_srcdoc && matches!(target, LoadTarget::Itself) {
+        // A link or script leads to about:srcdoc. Only the iframe element has the text, but the
+        // page around it may wait for a load event.
+        return Some(LoadContent::Blocked);
+    }
+    load_content(&request, target, reads_files)
 }
 
 impl KnownLoad {
