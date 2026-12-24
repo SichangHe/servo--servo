@@ -3904,7 +3904,8 @@ pub proof fn lemma_event_loop_reaches_one_partition<L, P, N, W, B, S>(
 /// Limits: [`is_bs`] counts it as an event of B if others navigate to B or close a document of B.
 /// The stored data is modelled as one table. Session storage is not copied to popups. Messages
 /// between documents (postMessage, ports, broadcasts, storage events) are not in the model, nor
-/// what a service worker does for the documents that use it. An opaque partition cannot be B.
+/// what a service worker does for the documents that use it, nor the user or the embedder clearing
+/// or setting stored data. An opaque partition cannot be B.
 #[cfg(verus_keep_ghost)]
 pub mod others {
     use super::*;
@@ -4176,7 +4177,7 @@ pub mod others {
         m.contains_key(x) == n.contains_key(x) && (m.contains_key(x) ==> m[x] == n[x])
     }
 
-    /// Everything that decides what B gets is the same in both states.
+    /// B's documents, event loops, grants and stored entries are the same in both states.
     /// `r`: only says which event loops are B's.
     pub open spec fn same_for_b<L, P, N, W, B, S, K, V>(r: Run<L, P, N, W, B, S, K, V>, b: LoopGrant<S>,
         x: World<L, P, N, W, B, S, K, V>, y: World<L, P, N, W, B, S, K, V>) -> bool {
