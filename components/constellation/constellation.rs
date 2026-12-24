@@ -122,7 +122,7 @@ use euclid::default::Size2D as UntypedSize2D;
 use fonts::SystemFontServiceProxy;
 use ipc_channel::router::ROUTER;
 use isolation_core::{
-    DocumentPlan, LoopKey, NavigationMove, PartitionKey, PipelineGrant, may_post_to,
+    DocumentPlan, LoopKey, NavigationMove, PartitionKey, PipelineGrant, ScopeGrant, may_post_to,
 };
 use keyboard_types::{Key, KeyState, Modifiers, NamedKey};
 use layout_api::{LayoutFactory, ScriptThreadFactory};
@@ -1006,27 +1006,38 @@ where
         self.document_partition(source)
     }
 
-    /// Tell the threads that serve all sites about a grant, and make the channels for it, of the
-    /// document in `load_data`. They may only be sent to `grant.event_loop()`. `None` if that has
-    /// the channels already.
-    ///
-    /// This is the only place that makes channels for pipelines. Nothing here chooses who gets
-    /// which partition: that is all in `grant`.
-    fn granted_threads(
+    /// The threads for public or for private browsing, whichever this grant is for.
+    pub(crate) fn threads_for_grant(
         &self,
-        grant: &PipelineGrant<ScriptEventLoopId, WebViewId, Host>,
-        load_data: &KnownLoad,
-    ) -> Option<(ResourceThreads, StorageThreads)> {
-        let (resource_threads, storage_threads) = if grant.is_private() {
+        grant: &ScopeGrant<ScriptEventLoopId, Host>,
+    ) -> (&ResourceThreads, &StorageThreads) {
+        if grant.is_private() {
             (
                 &self.private_resource_threads,
                 &self.private_storage_threads,
             )
         } else {
             (&self.public_resource_threads, &self.public_storage_threads)
+        }
+    }
+
+    /// Tell the threads that serve all sites about a grant, and make the channels for it, of the
+    /// document in `load_data`. The caller may send them only to `event_loop`. `None` if that has
+    /// the channels already, or if the grant is for another one.
+    ///
+    /// This is the only place that makes channels for pipelines. Nothing here chooses who gets
+    /// which partition: that is all in `grant`.
+    fn granted_threads(
+        &self,
+        grant: &PipelineGrant<ScriptEventLoopId, WebViewId, Host>,
+        event_loop: &EventLoop,
+        load_data: &KnownLoad,
+    ) -> Option<(ResourceThreads, StorageThreads)> {
+        let Some(scope) = grant.scope_for(event_loop.id()) else {
+            error!("{:?}: Grant for another event loop", event_loop.id());
+            return None;
         };
-        // The event loop's own channels serve no site, but clone session storage.
-        storage_threads.grant_webview(grant.own_webview_grant());
+        let (resource_threads, storage_threads) = self.threads_for_grant(scope);
         if grant.is_shared() {
             for webview in grant.webview_grants() {
                 storage_threads.grant_webview(webview);
@@ -1036,8 +1047,8 @@ where
         // Nothing is requested for a document that another one wrote.
         let requested = load_data.author().is_none().then(|| load_data.url.clone());
         Some((
-            resource_threads.granted(grant.scope(), requested, reads_files(load_data)),
-            storage_threads.granted(grant.scope(), grant.webview_grants()),
+            resource_threads.granted(scope, requested, reads_files(load_data)),
+            storage_threads.granted(scope, grant.webview_grants()),
         ))
     }
 
@@ -1172,8 +1183,10 @@ where
             webview_id,
             browsing_context_id,
         );
-        let Some((resource_threads, storage_threads)) = self.granted_threads(&grant, &load_data)
+        let Some((resource_threads, storage_threads)) =
+            self.granted_threads(&grant, &event_loop, &load_data)
         else {
+            self.grants.close_pipeline(new_pipeline_id);
             return error!("{new_pipeline_id}: No channels for a new pipeline");
         };
 
@@ -2379,7 +2392,7 @@ where
         let origin = request.creation.init.origin.clone();
         // Shared workers get their own partitioned channels, granted the partition of the document
         // that connects.
-        let Some((is_private, grant)) = self
+        let Some(grant) = self
             .grants
             .open_worker(pipeline_id, ScriptEventLoopId::new())
         else {
@@ -2387,29 +2400,17 @@ where
             return;
         };
         let partition = self.grants.partition_key(pipeline_id);
-        let key = (origin.clone(), is_private, partition);
-        let resource_threads = if is_private {
-            &self.private_resource_threads
-        } else {
-            &self.public_resource_threads
-        }
-        .granted(&grant, None, false);
+        let key = (origin.clone(), grant.is_private(), partition);
+        let (resource_threads, storage_threads) = self.threads_for_grant(&grant);
+        let resource_threads = resource_threads.granted(&grant, None, false);
         request.creation.init.resource_threads = resource_threads.clone();
-        request.creation.init.storage_threads = if is_private {
-            &self.private_storage_threads
-        } else {
-            &self.public_storage_threads
-        }
-        .scoped_to(grant);
+        request.creation.init.storage_threads = storage_threads.scoped_to(grant);
         request.creation.init.pipeline_id = pipeline_id;
         request.creation.init.online = self.online;
         request.creation.webview_id = webview_id;
         request.creation.browsing_context_id = pipeline.browsing_context_id;
         if !self.shared_worker_managers.contains_key(&key) {
             let manager_id = ScriptEventLoopId::new();
-            if !self.grants.add_workers(manager_id) {
-                error!("Workers {manager_id:?} already exist");
-            }
             let script_sender = match self.add_worker_sender(manager_id, origin.clone()) {
                 Ok(script_sender) => script_sender,
                 Err(error) => {
@@ -2418,6 +2419,11 @@ where
                     return;
                 },
             };
+            if !self.grants.add_workers(manager_id) {
+                error!("Workers {manager_id:?} already exist");
+                self.reject_shared_worker_connection(*request);
+                return;
+            }
             let (sender, host) = match SharedWorkerUnprivilegedContent::spawn(
                 self,
                 origin,
@@ -3057,7 +3063,10 @@ where
                 let scope = self.script_scope(sw_loop);
                 let sw_senders = SWManagerSenders {
                     constellation_sender: self.sw_manager_sender.clone(),
-                    resource_threads: self.public_resource_threads.granted(&grant, None, false),
+                    resource_threads: self
+                        .threads_for_grant(&grant)
+                        .0
+                        .granted(&grant, None, false),
                     own_sender: own_sender.clone(),
                     receiver,
                     paint_api: scope.paint(&self.paint_proxy.cross_process_paint_api),
@@ -4382,7 +4391,7 @@ where
             new_browsing_context_id,
             new_webview_id,
             Some(opener_browsing_context_id),
-            script_sender,
+            script_sender.clone(),
             self.paint_proxy.clone(),
             // New auxiliary WebViews start out as visible. The embedder can still
             // hide it with an explicit call to `WebView::hide()` in which case a
@@ -4391,7 +4400,7 @@ where
             load_data.clone(),
         );
         // With split event loops, the popup uses the channels of its opener.
-        let threads = self.granted_threads(&grant, &load_data);
+        let threads = self.granted_threads(&grant, &script_sender, &load_data);
         let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
             new_webview_id,
             new_pipeline_id,

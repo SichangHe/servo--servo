@@ -72,18 +72,9 @@ impl EventLoop {
             pipeline_namespace_id,
             is_private,
         )?;
-        let resource_threads = if is_private {
-            &constellation.private_resource_threads
-        } else {
-            &constellation.public_resource_threads
-        }
-        .granted(&own_scope, None, false);
-        let storage_threads = if is_private {
-            &constellation.private_storage_threads
-        } else {
-            &constellation.public_storage_threads
-        }
-        .scoped_to(own_scope);
+        let (resource_threads, storage_threads) = constellation.threads_for_grant(&own_scope);
+        let resource_threads = resource_threads.granted(&own_scope, None, false);
+        let storage_threads = storage_threads.scoped_to(own_scope);
 
         let initial_script_state = InitialScriptState {
             id: event_loop_id,

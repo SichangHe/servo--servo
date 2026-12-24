@@ -2274,19 +2274,24 @@ fn copy_site<S: Clone>(site: &Option<S>) -> (r: Option<S>)
 }
 
 /// The partition of one scope. Only [`GrantLedger`] makes these, and the threads that serve all
-/// sites are only told partitions in this form, so nobody can send one that it did not issue:
+/// sites are only told partitions in this form. There is one ledger, in the constellation. Others
+/// cannot write a grant, only deserialize one, which multiprocess mode needs:
 /// ```compile_fail,E0451
-/// let grant = isolation_core::ScopeGrant::<u8, u8> { scope: 1, top: None, site: Some(2) };
+/// let grant = isolation_core::ScopeGrant::<u8, u8> { scope: 1, private: false, top: None, site: Some(2) };
 /// ```
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, serde::Deserialize, serde::Serialize))]
 pub struct ScopeGrant<L, S> {
     scope: L,
+    /// Private browsing. The threads for this and for public browsing are separate, and the scope
+    /// only has channels to these.
+    private: bool,
     top: Option<S>,
     site: Option<S>,
 }
 
 impl<L: Copy, S> ScopeGrant<L, S> {
     pub closed spec fn scope_spec(self) -> L { self.scope }
+    pub closed spec fn private_spec(self) -> bool { self.private }
     pub closed spec fn top_spec(self) -> Option<S> { self.top }
     pub closed spec fn site_spec(self) -> Option<S> { self.site }
 
@@ -2296,6 +2301,13 @@ impl<L: Copy, S> ScopeGrant<L, S> {
         self.scope
     }
 
+    pub fn is_private(&self) -> (r: bool)
+        ensures r == self.private_spec(),
+    {
+        self.private
+    }
+
+    /// Scope, top-level site and site.
     pub fn into_parts(self) -> (r: (L, Option<S>, Option<S>))
         ensures r == (self.scope_spec(), self.top_spec(), self.site_spec()),
     {
@@ -2455,7 +2467,6 @@ pub struct LoopRecord<S> {
 /// The channels to send for a new pipeline.
 pub struct PipelineGrant<L, W, S> {
     event_loop: L,
-    private: bool,
     grant: ScopeGrant<L, S>,
     /// These channels exist and `event_loop` has them.
     shared: bool,
@@ -2465,23 +2476,9 @@ pub struct PipelineGrant<L, W, S> {
 
 impl<L: Copy, W: Copy, S: Clone> PipelineGrant<L, W, S> {
     pub closed spec fn event_loop_spec(self) -> L { self.event_loop }
-    pub closed spec fn private_spec(self) -> bool { self.private }
     pub closed spec fn grant_spec(self) -> ScopeGrant<L, S> { self.grant }
     pub closed spec fn shared_spec(self) -> bool { self.shared }
     pub closed spec fn webviews_spec(self) -> (W, Option<W>) { (self.webview, self.opener_webview) }
-
-    /// The only event loop that may get the channels.
-    pub fn event_loop(&self) -> (r: L)
-        ensures r == self.event_loop_spec(),
-    {
-        self.event_loop
-    }
-
-    pub fn is_private(&self) -> (r: bool)
-        ensures r == self.private_spec(),
-    {
-        self.private
-    }
 
     pub fn is_shared(&self) -> (r: bool)
         ensures r == self.shared_spec(),
@@ -2489,10 +2486,15 @@ impl<L: Copy, W: Copy, S: Clone> PipelineGrant<L, W, S> {
         self.shared
     }
 
-    pub fn scope(&self) -> (r: &ScopeGrant<L, S>)
-        ensures *r == self.grant_spec(),
+    /// To make the channels for `event_loop`. `None`: they are for another one.
+    pub fn scope_for(&self, event_loop: L) -> (r: Option<&ScopeGrant<L, S>>) where L: PartialEq
+        requires obeys_concrete_eq::<L>(),
+        ensures
+            r is Some <==> event_loop == self.event_loop_spec(),
+            r is Some ==> *r.unwrap() == self.grant_spec(),
     {
-        &self.grant
+        proof { reveal(obeys_concrete_eq); }
+        if self.event_loop.eq(&event_loop) { Some(&self.grant) } else { None }
     }
 
     /// The webviews that the scope may name.
@@ -2512,26 +2514,17 @@ impl<L: Copy, W: Copy, S: Clone> PipelineGrant<L, W, S> {
         grants
     }
 
-    /// The event loop's own channels may name the webview, too, but serve no site.
-    pub fn own_webview_grant(&self) -> (r: WebviewGrant<L, W, S>)
-        ensures
-            r.webview_spec() == self.webviews_spec().0,
-            r.grant_spec() == no_site_grant::<L, S>(self.event_loop_spec()),
-    {
-        let grant = ScopeGrant { scope: self.event_loop, top: None, site: None };
-        WebviewGrant { grant, webview: self.webview }
-    }
-
     fn copy_grant(&self) -> (r: ScopeGrant<L, S>)
         requires clones_are_equal::<S>(),
         ensures r == self.grant_spec(),
     {
-        ScopeGrant { scope: self.grant.scope, top: copy_site(&self.grant.top), site: copy_site(&self.grant.site) }
+        ScopeGrant {
+            scope: self.grant.scope,
+            private: self.grant.private,
+            top: copy_site(&self.grant.top),
+            site: copy_site(&self.grant.site),
+        }
     }
-}
-
-pub closed spec fn no_site_grant<L, S>(scope: L) -> ScopeGrant<L, S> {
-    ScopeGrant { scope, top: None, site: None }
 }
 
 /// All pipelines and event loops of the constellation, with what they were granted. All grants
@@ -2542,7 +2535,8 @@ pub struct GrantLedger<L, P, N, W, B, S> {
     senders: ScriptSenders<L, P, N, (W, B)>,
     loops: HashMap<L, LoopRecord<S>>,
     pipelines: HashMap<P, PipelineRecord<L, P, W, S>>,
-    /// Every id that was ever given to an event loop, worker or scope. None is given out twice.
+    /// Every id that was ever given to an event loop, a manager of workers or a scope. None is given
+    /// out twice.
     used: HashSet<L>,
 }
 
@@ -2789,14 +2783,12 @@ impl<L, P, N, W, B, S> LedgerView<L, P, N, W, B, S> {
             LedgerStep::Open { event_loop, pipeline, context, scope, plan } =>
                 if self.open_ok(event_loop, pipeline, scope, plan) {
                     let holder = Holder::Document(event_loop, pipeline);
-                    seq![Issued { holder, scope, partition: self.place(plan) },
-                        self.own_channels(event_loop, self.loops[event_loop].private)]
+                    seq![Issued { holder, scope, partition: self.place(plan) }]
                 } else { Seq::empty() },
             LedgerStep::OpenPopup { opener, pipeline, context, scope } => if self.popup_ok(opener, pipeline, scope) {
                 let record = self.popup_opened(opener, pipeline, context, scope).pipelines[pipeline];
                 let holder = Holder::Document(record.event_loop, pipeline);
-                seq![Issued { holder, scope: record.scope, partition: (record.private, record.top, record.site) },
-                    self.own_channels(record.event_loop, self.loops[record.event_loop].private)]
+                seq![Issued { holder, scope: record.scope, partition: (record.private, record.top, record.site) }]
             } else { Seq::empty() },
             LedgerStep::OpenWorker { pipeline, scope } => if self.worker_ok(pipeline, scope) {
                 seq![Issued { holder: Holder::Worker, scope, partition: self.worker_place(pipeline) }]
@@ -2830,6 +2822,7 @@ impl<L, P, N, W, B, S> LedgerView<L, P, N, W, B, S> {
         // The channels are those of the document, and the messages come from where they were sent.
         &&& record.site == record.document.granted_spec() && navigation_reaches(record.document)
         &&& self.senders.homes.contains_key(p) ==> self.senders.homes[p].event_loop == record.event_loop
+        &&& self.loops.contains_key(record.event_loop) ==> self.senders.homes.contains_key(p)
         &&& self.split && self.loops.contains_key(record.event_loop) ==>
             binding_holds(self.loops[record.event_loop].binding, (record.private, record.top, record.site))
     }
@@ -2883,7 +2876,7 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, W: Copy, B: 
             let step = LedgerStep::AddLoop { event_loop, namespace, private };
             &&& final(self).wf() && final(self).view() == old(self).view().after(step)
             &&& r is Some <==> old(self).view().issued(step).len() == 1
-            &&& r is Some ==> r.unwrap() == no_site_grant::<L, S>(event_loop)
+            &&& r is Some ==> grant_is(r.unwrap(), old(self).view().issued(step)[0])
         }),
     {
         proof { lemma_ledger_step_keeps_inv(old(self).view(), LedgerStep::AddLoop { event_loop, namespace, private }); }
@@ -2892,7 +2885,7 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, W: Copy, B: 
         self.senders.add_namespace(event_loop, namespace);
         self.loops.insert(event_loop, LoopRecord { private, binding: LoopBinding::new(self.split, private) });
         self.used.insert(event_loop);
-        Some(ScopeGrant { scope: event_loop, top: None, site: None })
+        Some(ScopeGrant { scope: event_loop, private, top: None, site: None })
     }
 
     /// The shared workers of one manager. False, and nothing changes, if the id was used before.
@@ -2924,7 +2917,9 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, W: Copy, B: 
         proof { lemma_ledger_step_keeps_inv(old(self).view(), LedgerStep::AddServiceWorkers { workers, pipeline }); }
         let Some(record) = self.pipelines.get(&pipeline) else { return None };
         if record.private || self.used.contains(&workers) { return None; }
-        let grant = ScopeGrant { scope: workers, top: copy_site(&record.site), site: copy_site(&record.site) };
+        let grant = ScopeGrant {
+            scope: workers, private: false, top: copy_site(&record.site), site: copy_site(&record.site),
+        };
         proof { assert(!old(self).view().loops.contains_key(workers)); }
         self.senders.add_sender(workers, true);
         self.used.insert(workers);
@@ -3078,7 +3073,7 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, W: Copy, B: 
         ensures ({
             let step = LedgerStep::Open { event_loop, pipeline, context, scope, plan };
             &&& final(self).wf() && final(self).view() == old(self).view().after(step)
-            &&& r is Some <==> old(self).view().issued(step).len() == 2
+            &&& r is Some <==> old(self).view().issued(step).len() == 1
             &&& r is Some ==> !r.unwrap().shared_spec() && r.unwrap().webviews_spec() == (context.0, None::<W>)
                 && pipeline_grant_is(r.unwrap(), pipeline, old(self).view().issued(step))
         }),
@@ -3088,13 +3083,13 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, W: Copy, B: 
         let private = plan.private;
         if self.used.contains(&scope) || !self.is_new_pipeline(pipeline)
             || !self.loop_admits(event_loop, private, &top, &site) { return None; }
-        let grant = ScopeGrant { scope, top: copy_site(&top), site: copy_site(&site) };
+        let grant = ScopeGrant { scope, private, top: copy_site(&top), site: copy_site(&site) };
         self.bind_scope(event_loop, scope, private, copy_site(&top), copy_site(&site));
         self.senders.add_pipeline(event_loop, pipeline, context);
         self.pipelines.insert(pipeline, PipelineRecord {
             event_loop, webview: context.0, parent: plan.parent, scope, private, top, site, document: plan.document,
         });
-        Some(PipelineGrant { event_loop, private, grant, shared: false, webview: context.0, opener_webview: None })
+        Some(PipelineGrant { event_loop, grant, shared: false, webview: context.0, opener_webview: None })
     }
 
     /// The record of a new document that uses the channels of `by`.
@@ -3154,7 +3149,7 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, W: Copy, B: 
         ensures ({
             let step = LedgerStep::OpenPopup { opener, pipeline, context, scope };
             &&& final(self).wf() && final(self).view() == old(self).view().after(step)
-            &&& r is Some <==> old(self).view().issued(step).len() == 2
+            &&& r is Some <==> old(self).view().issued(step).len() == 1
             &&& r is Some ==> r.unwrap().shared_spec() == old(self).view().split
                 && r.unwrap().webviews_spec() == (context.0, if old(self).view().split { None } else {
                     Some(old(self).view().pipelines[opener].webview) })
@@ -3173,25 +3168,26 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, W: Copy, B: 
             record.top = copy_site(&record.site);
             self.bind_scope(event_loop, scope, private, copy_site(&record.top), copy_site(&record.site));
         }
-        let grant = ScopeGrant { scope: record.scope, top: copy_site(&record.top), site: copy_site(&record.site) };
+        let grant = ScopeGrant {
+            scope: record.scope, private, top: copy_site(&record.top), site: copy_site(&record.site),
+        };
         self.senders.add_pipeline(event_loop, pipeline, context);
         self.pipelines.insert(pipeline, record);
         Some(PipelineGrant {
-            event_loop, private, grant, shared: self.split, webview: context.0,
+            event_loop, grant, shared: self.split, webview: context.0,
             opener_webview: if self.split { None } else { Some(opener_webview) },
         })
     }
 
     /// The grant for a shared worker that the document of `pipeline` connects to, in the partition
-    /// of that document, and whether that is in private browsing.
-    pub fn open_worker(&mut self, pipeline: P, scope: L) -> (r: Option<(bool, ScopeGrant<L, S>)>)
+    /// of that document.
+    pub fn open_worker(&mut self, pipeline: P, scope: L) -> (r: Option<ScopeGrant<L, S>>)
         requires lawful_ledger::<L, P, N, S>(), old(self).wf(),
         ensures ({
             let step = LedgerStep::OpenWorker { pipeline, scope };
             &&& final(self).wf() && final(self).view() == old(self).view().after(step)
             &&& r is Some <==> old(self).view().issued(step).len() == 1
-            &&& r is Some ==> grant_is(r.unwrap().1, old(self).view().issued(step)[0])
-                && r.unwrap().0 == old(self).view().issued(step)[0].partition.0
+            &&& r is Some ==> grant_is(r.unwrap(), old(self).view().issued(step)[0])
         }),
     {
         proof { lemma_ledger_step_keeps_inv(old(self).view(), LedgerStep::OpenWorker { pipeline, scope }); }
@@ -3204,7 +3200,7 @@ impl<L: Eq + Hash + Copy, P: Eq + Hash + Copy, N: Eq + Hash + Copy, W: Copy, B: 
         };
         let private = record.private;
         self.used.insert(scope);
-        Some((private, ScopeGrant { scope, top, site }))
+        Some(ScopeGrant { scope, private, top, site })
     }
 
     /// The pipeline is gone. Its event loop can still have messages of it under way.
@@ -3351,16 +3347,14 @@ impl<L, P, N, W, B, S> LedgerView<L, P, N, W, B, S> {
 
 /// The code gives out exactly what the specification says is issued.
 pub open spec fn grant_is<L: Copy, P, S>(grant: ScopeGrant<L, S>, issued: Issued<L, P, S>) -> bool {
-    grant.scope_spec() == issued.scope && grant.top_spec() == issued.partition.1
-        && grant.site_spec() == issued.partition.2
+    grant.scope_spec() == issued.scope
+        && (grant.private_spec(), grant.top_spec(), grant.site_spec()) == issued.partition
 }
 
 pub open spec fn pipeline_grant_is<L: Copy, P, W: Copy, S: Clone>(
     grant: PipelineGrant<L, W, S>, pipeline: P, issued: Seq<Issued<L, P, S>>) -> bool {
-    &&& issued.len() == 2 && grant_is(grant.grant_spec(), issued[0]) && grant.private_spec() == issued[0].partition.0
+    &&& issued.len() == 1 && grant_is(grant.grant_spec(), issued[0])
     &&& issued[0].holder == Holder::Document(grant.event_loop_spec(), pipeline)
-    &&& issued[1].holder == Holder::<L, P>::Loop(grant.event_loop_spec())
-    &&& grant_is(no_site_grant::<L, S>(grant.event_loop_spec()), issued[1])
 }
 
 /// Every operation leads from a good state to a good state.
@@ -3531,6 +3525,48 @@ pub proof fn lemma_event_loop_keeps_one_partition<L, P, N, W, B, S>(
     assert(issued_consistent(true, ledger_issued(true, steps)[i], ledger_issued(true, steps)[j]));
 }
 
+/// What an open pipeline is recorded with was issued: to its event loop, for this document or
+/// the one whose channels it shares.
+pub open spec fn was_issued<L, P, W, S>(issued: Seq<Issued<L, P, S>>, record: PipelineRecord<L, P, W, S>) -> bool {
+    exists|i: int| 0 <= i < issued.len() && #[trigger] is_grant_of(issued[i], record)
+}
+
+pub open spec fn is_grant_of<L, P, W, S>(issued: Issued<L, P, S>, record: PipelineRecord<L, P, W, S>) -> bool {
+    &&& issued.scope == record.scope && issued.partition == (record.private, record.top, record.site)
+    &&& issued.holder is Document && issued.holder->Document_0 == record.event_loop
+}
+
+proof fn lemma_open_pipeline_was_issued<L, P, N, W, B, S>(
+    split: bool, steps: Seq<LedgerStep<L, P, N, W, B, S>>, p: P)
+    requires steps_are_wf(steps), ledger_run(split, steps).pipelines.contains_key(p),
+    ensures was_issued(ledger_issued(split, steps), ledger_run(split, steps).pipelines[p]),
+    decreases steps.len(),
+{
+    let before = steps.drop_last();
+    let step = steps.last();
+    assert(steps[steps.len() - 1] == step);
+    assert forall|i: int| 0 <= i < before.len() implies step_is_wf(#[trigger] before[i]) by { assert(before[i] == steps[i]); }
+    let s = ledger_run(split, before);
+    let old = ledger_issued(split, before);
+    let all = ledger_issued(split, steps);
+    let record = s.after(step).pipelines[p];
+    assert(all == old + s.issued(step));
+    // Whose channels it uses, if they are older than this step.
+    let from = match step {
+        LedgerStep::OpenChild { parent, pipeline, .. } => if s.pipelines.contains_key(p) { p } else { parent },
+        _ => p,
+    };
+    if s.pipelines.contains_key(from) && (from != p || s.pipelines[p] == record) {
+        lemma_open_pipeline_was_issued(split, before, from);
+        let i = choose|i: int| 0 <= i < old.len() && #[trigger] is_grant_of(old[i], s.pipelines[from]);
+        assert(all[i] == old[i]);
+        assert(is_grant_of(all[i], record));
+    } else {
+        assert(all[old.len() as int] == s.issued(step)[0]);
+        assert(is_grant_of(all[old.len() as int], record));
+    }
+}
+
 /// An open pipeline is recorded with the partition that was issued for its scope, and that is of
 /// the site of the document that it was made for. So whatever URL its event loop may claim
 /// (`claimed`) after any redirects is of the granted site, or the grant is opaque, or the URL
@@ -3544,12 +3580,14 @@ pub proof fn lemma_pipeline_record_matches_document<L, P, N, W, B, S>(
         &&& record.site == record.document.granted_spec()
         &&& record.document.admits_url_spec(claimed) ==>
             record.site is None || claimed is None || claimed == record.site
+        &&& was_issued(ledger_issued(split, steps), record)
         &&& 0 <= i < ledger_issued(split, steps).len() && ledger_issued(split, steps)[i].scope == record.scope ==>
             ledger_issued(split, steps)[i].partition == (record.private, record.top, record.site)
         &&& forall|el: L| #[trigger] s.senders.source_ok(el, p, MessageClass::Documents) ==> el == record.event_loop
     }),
 {
     lemma_ledger_run(split, steps);
+    lemma_open_pipeline_was_issued(split, steps, p);
     let s = ledger_run(split, steps);
     assert(s.record_inv(p));
     let site = s.pipelines[p].document;
@@ -3566,7 +3604,7 @@ pub proof fn lemma_pipeline_record_matches_document<L, P, N, W, B, S>(
 
 /// What is issued for a pipeline is for the site of its document: the planned one, or for the
 /// initial document of a popup that of its opener. In an iframe, the top-level site is that of
-/// the document around it.
+/// the document around it, or opaque if that is closed already.
 pub proof fn lemma_grant_is_for_the_document<L, P, N, W, B, S>(
     s: LedgerView<L, P, N, W, B, S>, step: LedgerStep<L, P, N, W, B, S>, el: L, p: P, k: int)
     requires
@@ -3584,6 +3622,8 @@ pub proof fn lemma_grant_is_for_the_document<L, P, N, W, B, S>(
                 &&& plan.parent_spec() is None ==> top == site
                 &&& plan.parent_spec() is Some && s.pipelines.contains_key(plan.parent_spec().unwrap()) ==>
                     top == s.pipelines[plan.parent_spec().unwrap()].top
+                &&& plan.parent_spec() is Some && !s.pipelines.contains_key(plan.parent_spec().unwrap()) ==>
+                    top is None
             },
             LedgerStep::OpenPopup { opener, .. } => s.pipelines.contains_key(opener) && top == site
                 && site == s.pipelines[opener].site && private == s.pipelines[opener].private,
@@ -3597,21 +3637,22 @@ pub proof fn lemma_grant_is_for_the_document<L, P, N, W, B, S>(
     if let LedgerStep::OpenPopup { opener, .. } = step { assert(s.record_inv(opener)); }
 }
 
-/// No open document or event loop uses this scope any more; for one of a worker: always.
+/// No open document uses this scope any more; for one of a worker or an event loop's own channels:
+/// always.
 pub open spec fn scope_is_closed<L, P, N, W, B, S>(s: LedgerView<L, P, N, W, B, S>, scope: L) -> bool {
-    &&& s.used.contains(scope) && !s.loops.contains_key(scope)
+    &&& s.used.contains(scope)
     &&& forall|p: P| #[trigger] s.pipelines.contains_key(p) ==> s.pipelines[p].scope != scope
 }
 
-/// Closing the only document of a scope closes the scope, and so does closing an event loop for
-/// its own channels.
+/// Closing the only document of a scope closes the scope. That of an event loop's own channels
+/// counts as closed from the start: it is granted once, when the event loop is made.
 pub proof fn lemma_closing_closes_scope<L, P, N, W, B, S>(s: LedgerView<L, P, N, W, B, S>, p: P, el: L)
     requires s.inv(),
     ensures
         s.pipelines.contains_key(p) && (forall|q: P| #[trigger] s.pipelines.contains_key(q) && q != p ==>
             s.pipelines[q].scope != s.pipelines[p].scope) ==>
             scope_is_closed(s.after(LedgerStep::ClosePipeline { pipeline: p }), s.pipelines[p].scope),
-        s.loops.contains_key(el) ==> scope_is_closed(s.after(LedgerStep::CloseSender { sender: el }), el),
+        s.loops.contains_key(el) ==> scope_is_closed(s, el),
 {
     if s.pipelines.contains_key(p) { assert(s.record_inv(p)); }
     assert(forall|q: P| #[trigger] s.pipelines.contains_key(q) ==> s.record_inv(q));
@@ -3652,15 +3693,58 @@ pub proof fn lemma_closed_scope_gets_nothing<L, P, N, W, B, S>(
     }
 }
 
-/// Nothing is issued in the name of a closed pipeline, unless its event loop is closed, too, and
-/// the id is used again.
+pub open spec fn is_for_pipeline<L, P, S>(issued: Issued<L, P, S>, p: P) -> bool {
+    issued.holder is Document && issued.holder->Document_1 == p
+}
+
+/// After an open pipeline is closed, nothing is ever issued in its name again, and it does not open
+/// again, at least while its event loop lives: until then its id is taken.
 pub proof fn lemma_closed_pipeline_gets_nothing<L, P, N, W, B, S>(
-    s: LedgerView<L, P, N, W, B, S>, step: LedgerStep<L, P, N, W, B, S>, el: L, p: P, k: int)
-    requires s.senders.homes.contains_key(p), !s.pipelines.contains_key(p), 0 <= k < s.issued(step).len(),
-    ensures
-        s.issued(step)[k].holder != Holder::Document(el, p),
-        !s.after(step).pipelines.contains_key(p),
+    split: bool, before: Seq<LedgerStep<L, P, N, W, B, S>>, after: Seq<LedgerStep<L, P, N, W, B, S>>, p: P)
+    requires
+        steps_are_wf(before), steps_are_wf(after),
+        ledger_run(split, before).pipelines.contains_key(p),
+        ledger_run(split, before).loops.contains_key(ledger_run(split, before).pipelines[p].event_loop),
+        forall|i: int| 0 <= i < after.len() ==>
+            #[trigger] after[i] != (LedgerStep::CloseSender { sender: ledger_run(split, before).pipelines[p].event_loop }),
+    ensures ({
+        let steps = before.push(LedgerStep::ClosePipeline { pipeline: p }) + after;
+        &&& !ledger_run(split, steps).pipelines.contains_key(p)
+        &&& ledger_run(split, steps).senders.homes.contains_key(p)
+        &&& ledger_run(split, steps).senders.homes[p].event_loop == ledger_run(split, before).pipelines[p].event_loop
+        &&& ledger_issued(split, steps).len() >= ledger_issued(split, before).len()
+        &&& forall|i: int| ledger_issued(split, before).len() <= i < ledger_issued(split, steps).len() ==>
+            !is_for_pipeline(#[trigger] ledger_issued(split, steps)[i], p)
+    }),
+    decreases after.len(),
 {
+    let close = LedgerStep::ClosePipeline { pipeline: p };
+    let closed = before.push(close);
+    let steps = closed + after;
+    if after.len() == 0 {
+        assert(steps =~= closed);
+        assert(closed.drop_last() =~= before && closed.last() == close);
+        lemma_ledger_run(split, before);
+        assert(ledger_run(split, before).record_inv(p));
+        assert(ledger_issued(split, steps) =~= ledger_issued(split, before));
+    } else {
+        let earlier = after.drop_last();
+        let step = after.last();
+        assert(after[after.len() - 1] == step);
+        assert forall|i: int| 0 <= i < earlier.len() implies step_is_wf(#[trigger] earlier[i]) && earlier[i] == after[i] by {
+            assert(earlier[i] == after[i]);
+        }
+        lemma_closed_pipeline_gets_nothing(split, before, earlier, p);
+        assert(steps.drop_last() =~= closed + earlier && steps.last() == step);
+        let s = ledger_run(split, closed + earlier);
+        let old = ledger_issued(split, closed + earlier);
+        let all = ledger_issued(split, steps);
+        assert(all == old + s.issued(step));
+        assert forall|i: int| ledger_issued(split, before).len() <= i < all.len() implies
+            !is_for_pipeline(#[trigger] all[i], p) by {
+            if i < old.len() { assert(all[i] == old[i]); } else { assert(all[i] == s.issued(step)[i - old.len()]); }
+        }
+    }
 }
 
 /// What the network and storage threads do on a message about scopes. Only the constellation sends
@@ -3698,8 +3782,8 @@ pub open spec fn storage_runs<L, P, W, S>(
     }
 }
 
-/// The constellation only sends what the ledger issued: the messages contain a [`ScopeGrant`],
-/// which nobody else can make. They can be late, repeated or lost.
+/// The constellation only sends what its ledger issued: the messages contain a [`ScopeGrant`],
+/// which only a ledger can make, and nobody else has one. They can be late, repeated or lost.
 pub open spec fn only_issued<L, P, N, W, B, S>(
     split: bool, steps: Seq<LedgerStep<L, P, N, W, B, S>>, messages: Seq<ScopeMessage<L, P, W, S>>) -> bool {
     forall|k: int| 0 <= k < messages.len() && (#[trigger] messages[k]) is Grant ==>
@@ -4175,9 +4259,15 @@ mod tests {
         assert!(ledger.add_loop(LOOP, 100, false).is_some());
         assert!(ledger.add_loop(OTHER, 200, false).is_some());
         let page = ledger.open(LOOP, 10, ('w', ()), 50, load(None, "b.com"));
-        assert_eq!(parts(page.unwrap().scope()), (50, "b.com", "b.com"));
+        assert_eq!(
+            parts(page.unwrap().scope_for(LOOP).unwrap()),
+            (50, "b.com", "b.com")
+        );
         let frame = ledger.open(OTHER, 20, ('w', ()), 51, load(Some(10), "a.com"));
-        assert_eq!(parts(frame.unwrap().scope()), (51, "b.com", "a.com"));
+        assert_eq!(
+            parts(frame.unwrap().scope_for(OTHER).unwrap()),
+            (51, "b.com", "a.com")
+        );
         ledger
     }
 
@@ -4229,7 +4319,9 @@ mod tests {
         assert!(!ledger.may_open_popup(20));
         assert!(ledger.open_popup(20, 30, ('p', ()), 61).is_none());
         let popup = ledger.open_popup(10, 30, ('p', ()), 61).unwrap();
-        assert!(popup.is_shared() && parts(popup.scope()) == (50, "b.com", "b.com"));
+        assert!(
+            popup.is_shared() && parts(popup.scope_for(LOOP).unwrap()) == (50, "b.com", "b.com")
+        );
         assert_eq!(popup.webview_grants().len(), 1);
     }
 
@@ -4246,15 +4338,14 @@ mod tests {
         assert!(ledger.admits_url(21, &None) && !ledger.admits_url(21, &site("b.com")));
 
         let popup = ledger.open_popup(20, 30, ('p', ()), 60).unwrap();
-        assert!(!popup.is_shared() && popup.event_loop() == OTHER);
-        assert_eq!(parts(popup.scope()), (60, "a.com", "a.com"));
+        assert!(!popup.is_shared() && popup.scope_for(LOOP).is_none());
+        assert_eq!(
+            parts(popup.scope_for(OTHER).unwrap()),
+            (60, "a.com", "a.com")
+        );
         let grants = popup.webview_grants().into_iter();
         let webviews: Vec<_> = grants.map(|grant| grant.into_parts().1).collect();
         assert_eq!(webviews, ['p', 'w']);
-        assert_eq!(
-            parts(&popup.own_webview_grant().into_parts().0),
-            (OTHER, "", "")
-        );
     }
 
     #[test]
@@ -4268,7 +4359,7 @@ mod tests {
         assert!(ledger.plan_move(30, redirect("a.com", "c.com")).is_none());
         let plan = ledger.plan_move(20, redirect("a.com", "c.com")).unwrap();
         let hop = ledger.open(LOOP, 21, ('w', ()), 60, plan).unwrap();
-        assert_eq!(parts(hop.scope()), (60, "b.com", "c.com"));
+        assert_eq!(parts(hop.scope_for(LOOP).unwrap()), (60, "b.com", "c.com"));
         // What the event loop wrote is not what a server sent.
         let author = ledger.author(20);
         assert_eq!(author.site(), &site("a.com"));
@@ -4279,14 +4370,16 @@ mod tests {
     #[test]
     fn workers_get_the_partition_of_the_document() {
         let mut ledger = ledger(false);
-        let (is_private, grant) = ledger.open_worker(20, 60).unwrap();
-        assert!(!is_private && parts(&grant) == (60, "b.com", "a.com"));
+        let grant = ledger.open_worker(20, 60).unwrap();
+        assert!(!grant.is_private() && parts(&grant) == (60, "b.com", "a.com"));
         let grant = ledger.add_service_workers(61, 20).unwrap();
         assert_eq!(parts(&grant), (61, "a.com", "a.com"));
         let plan = DocumentPlan::load(None, true, false, None, site("a.com"));
-        assert!(ledger.open(LOOP, 30, ('w', ()), 62, plan).is_some());
+        // Of the document, also if its event loop is public.
+        let page = ledger.open(LOOP, 30, ('w', ()), 62, plan).unwrap();
+        assert!(page.scope_for(LOOP).unwrap().is_private());
         assert!(ledger.add_service_workers(63, 30).is_none());
-        assert!(ledger.open_worker(30, 63).unwrap().0);
+        assert!(ledger.open_worker(30, 63).unwrap().is_private());
         // An opaque frame, or one in an opaque page, shares nothing.
         assert!(
             ledger
@@ -4298,7 +4391,7 @@ mod tests {
                 .open(LOOP, 32, ('w', ()), 65, load(Some(31), "a.com"))
                 .is_some()
         );
-        assert_eq!(parts(&ledger.open_worker(32, 66).unwrap().1), (66, "", ""));
+        assert_eq!(parts(&ledger.open_worker(32, 66).unwrap()), (66, "", ""));
         assert_eq!(ledger.partition_key(32), PartitionKey::Opaque(32));
     }
 

@@ -42,7 +42,7 @@ fn issue(scope: ScriptEventLoopId, top: Option<Host>, site: Option<Host>) -> Sto
         .unwrap();
     let frame = DocumentPlan::load(Some(0), false, false, None, site);
     let grant = ledger.open(event_loop, 1, ((), ()), scope, frame);
-    grant.unwrap().scope().clone()
+    grant.unwrap().scope_for(event_loop).unwrap().clone()
 }
 
 struct Test {
