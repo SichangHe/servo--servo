@@ -2274,8 +2274,10 @@ fn copy_site<S: Clone>(site: &Option<S>) -> (r: Option<S>)
 }
 
 /// The partition of one scope. Only [`GrantLedger`] makes these, and the threads that serve all
-/// sites are only told partitions in this form. There is one ledger, in the constellation. Others
-/// cannot write a grant, only deserialize one, which multiprocess mode needs:
+/// sites are only told partitions in this form. There is one ledger, in the constellation. Nothing
+/// enforces that: other code in this process could make a second ledger, which would issue grants
+/// too. Apart from that, others cannot write a grant, only deserialize one, which multiprocess mode
+/// needs:
 /// ```compile_fail,E0451
 /// let grant = isolation_core::ScopeGrant::<u8, u8> { scope: 1, private: false, top: None, site: Some(2) };
 /// ```
