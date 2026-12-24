@@ -497,6 +497,13 @@ pub(crate) fn navigate(
 ) {
     let document = window.Document();
 
+    // A navigable is sandboxed by itself, not by who navigates it. So a popup of a sandboxed
+    // document is sandboxed only if it got the flags when it was opened, which
+    // `allow-popups-to-escape-sandbox` prevents.
+    // <https://html.spec.whatwg.org/multipage/#determining-the-creation-sandboxing-flags>
+    load_data.creation_sandboxing_flag_set =
+        document.creation_sandboxing_flag_set_considering_parent_iframe();
+
     // <https://html.spec.whatwg.org/multipage/#process-a-navigate-fetch>
     if force_reload {
         // Step 7. If entry's document state's reload pending is true, then set request's reload-navigation flag.

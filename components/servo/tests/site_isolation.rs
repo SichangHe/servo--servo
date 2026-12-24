@@ -1648,3 +1648,87 @@ by_default_and_split!(
     iframes_have_no_threads,
     iframes_have_no_threads_when_split
 );
+
+/// Popups that a sandboxed iframe opens and navigates, by script or by a link. By the HTML
+/// standard, they are sandboxed unless the iframe has `allow-popups-to-escape-sandbox`.
+fn popups_of_sandboxed_iframe(sandbox: &str, escapes: bool) {
+    let browser = Browser::new(false, "a.test", "/");
+    let page = &browser.webview;
+    let port = browser.port;
+    browser.eval(
+        page,
+        &format!(
+            "(() => {{
+                const iframe = document.createElement('iframe');
+                iframe.sandbox = '{sandbox}';
+                iframe.src = 'http://b.test:{port}/frame';
+                iframe.onload = () => window.loaded = true;
+                document.body.append(iframe);
+            }})()"
+        ),
+    );
+    browser.wait_for("iframe", || browser.eval(page, "window.loaded") == "true");
+    assert_eq!(browser.eval_in(page, "frames[0]", "origin"), "null");
+
+    let by_script = "(window.popup = open(), popup.location.href = URL, 1)";
+    let by_link = "(() => {
+        const link = document.createElement('a');
+        link.href = URL;
+        link.target = '_blank';
+        link.rel = 'opener';
+        document.body.append(link);
+        link.click();
+    })()";
+    let mut failures = Vec::new();
+    for (kind, script) in [("script", by_script), ("link", by_link)] {
+        for host in ["b.test", "c.test"] {
+            let url = format!("http://{host}:{port}/{kind}");
+            let popups = browser.delegate.popups.borrow().len();
+            browser.eval_in(
+                page,
+                "frames[0]",
+                &script.replace("URL", &format!("'{url}'")),
+            );
+            browser.wait_for("popup", || browser.delegate.popups.borrow().len() > popups);
+            let popup = browser.delegate.popups.borrow().last().cloned().unwrap();
+            let state = |url: &str| {
+                let expected = Ok(JSValue::String(format!("{url}complete")));
+                browser.evaluate_now(&popup, "document.URL + document.readyState") == expected
+            };
+            browser.wait_for(&url, || state(&url));
+            let origin = |host: &str| match escapes {
+                true => format!("http://{host}:{port}"),
+                false => "null".to_string(),
+            };
+            let describe = "[origin, !!opener]";
+            let actual = browser.eval(&popup, describe);
+            if actual != format!("{},true", origin(host)) {
+                failures.push(format!("{url}: {actual}"));
+            }
+
+            // The sandbox is that of the popup, whatever it navigates to.
+            let next = format!("http://d.test:{port}/next");
+            browser.eval(&popup, &format!("(location.href = '{next}', 1)"));
+            browser.wait_for(&next, || state(&next));
+            let actual = browser.eval(&popup, describe);
+            if actual != format!("{},true", origin("d.test")) {
+                failures.push(format!("{url}, then {next}: {actual}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "wrong origins: {failures:#?}");
+    browser.finish();
+}
+
+#[test]
+fn popups_that_may_escape_sandbox() {
+    popups_of_sandboxed_iframe(
+        "allow-scripts allow-popups allow-popups-to-escape-sandbox",
+        true,
+    );
+}
+
+#[test]
+fn popups_stay_sandboxed() {
+    popups_of_sandboxed_iframe("allow-scripts allow-popups", false);
+}
