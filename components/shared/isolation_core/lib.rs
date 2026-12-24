@@ -2187,6 +2187,30 @@ pub proof fn lemma_unsent_port_stays_private<L, P>(
     }
 }
 
+proof fn lemma_port_step_gives_nothing<L, P>(ports: Map<P, PortView<L>>, step: PortStep<L, P>, el: L, port: P)
+    requires
+        !port_held(ports, el, port), !port_used(ports, el, port), step != PortStep::Create(el, port),
+        step != PortStep::Deliver(el, port, false), step != PortStep::Deliver(el, port, true),
+    ensures !port_held(port_step(ports, step), el, port), !port_used(port_step(ports, step), el, port),
+{
+    let after = port_step(ports, step);
+    match step {
+        PortStep::Create(maker, p) => if p == port && !ports.contains_key(p) {
+            assert(maker != el);
+            assert(after[port] == new_port(maker));
+        },
+        PortStep::Post(_, p) => if p == port && after != ports {
+            assert(after[port].users == ports[port].users && after[port].holders == ports[port].holders);
+        },
+        PortStep::Deliver(to, p, shared) => if p == port && after != ports {
+            assert(to != el) by { assert(shared == true || shared == false); }
+            assert(after[port].holders == ports[port].holders.insert(to));
+            assert(!ports[port].holders.contains(el) && !ports[port].users.contains(el));
+        },
+        PortStep::Remove(_) => {},
+    }
+}
+
 /// A loop uses, or ever held, a port only if it already did, made the port, or got a message
 /// with it.
 pub proof fn lemma_port_held_only_by_delivery<L, P>(
@@ -2208,6 +2232,8 @@ pub proof fn lemma_port_held_only_by_delivery<L, P>(
         }
         lemma_port_held_only_by_delivery(ports, before, el, port);
         assert(steps.last() == steps[steps.len() - 1]);
+        lemma_port_step_gives_nothing(port_run(ports, before), steps.last(), el, port);
+        assert(port_run(ports, steps) == port_step(port_run(ports, before), steps.last()));
     }
 }
 
@@ -3865,6 +3891,965 @@ pub proof fn lemma_event_loop_reaches_one_partition<L, P, N, W, B, S>(
     lemma_event_loop_keeps_one_partition(steps, i, j, el, p, q);
     lemma_threads_hold_what_was_issued(true, steps, messages, states, i);
     lemma_threads_hold_what_was_issued(true, steps, messages, states, j);
+}
+
+// ---------------------------------------------------------------------------------------------
+// What others cannot change for one partition, over any sequence of events. Only specification and
+// proof: a build without Verus has nothing of this module.
+
+/// B is one partition. A run is any sequence of ledger operations, grant messages and requests, from
+/// the start of the browser, with `split` on. Between two events of B, others change nothing that
+/// decides what B gets.
+///
+/// Limits: [`is_bs`] counts it as an event of B if others navigate to B or close a document of B.
+/// The stored data is modelled as one table. Session storage is not copied to popups. Messages
+/// between documents (postMessage, ports, broadcasts, storage events) are not in the model, nor
+/// what a service worker does for the documents that use it. An opaque partition cannot be B.
+#[cfg(verus_keep_ghost)]
+pub mod others {
+    use super::*;
+
+    /// Who causes an event.
+    pub ghost enum Actor<L> {
+        /// Any code in this event loop, also if it is compromised.
+        Script(L),
+        /// Shared or service workers, with the channels of this scope.
+        Worker(L),
+        /// User, embedder, the end of a page, or the constellation by itself.
+        Constellation,
+    }
+
+    /// Reading or changing one entry of the stored data. `K`: which store, origin, webview for session
+    /// storage, name. `V`: the data.
+    pub ghost enum TableOp<K, V> { Read(K), Write(K, V), Remove(K) }
+
+    /// A message on a channel, with what its access rule looks at.
+    pub ghost enum Ask<W, S> {
+        /// Cookies, HTTP cache, ...: [`net_route_spec`].
+        Net(NetRequest<S>),
+        /// localStorage and sessionStorage: [`storage_may_send_spec`].
+        Web(StorageRequest<W, S>),
+        /// IndexedDB, Cache API, storage buckets: [`storage_key_part_spec`].
+        Keyed(Option<S>),
+    }
+
+    pub ghost enum Act<L, P, N, W, B, S, K, V> {
+        Ledger(LedgerStep<L, P, N, W, B, S>),
+        /// The network and storage threads get a message about scopes, maybe late, twice or never.
+        Told(ScopeMessage<L, P, W, S>),
+        /// `stamp`: what the channel was made from.
+        Ask { stamp: Issued<L, P, S>, ask: Ask<W, S>, op: TableOp<K, V> },
+    }
+
+    pub ghost struct Event<L, P, N, W, B, S, K, V> { pub by: Actor<L>, pub act: Act<L, P, N, W, B, S, K, V> }
+
+    /// Under what an entry is stored.
+    pub ghost enum Drawer<S, L> { Net(PartitionKey<S, L>), Web(Option<S>, Option<S>), Keyed(Option<S>, Option<S>) }
+
+    /// The threads for private, or those for public browsing.
+    pub ghost struct Threads<L, W, S, K, V> {
+        pub net: Map<L, NetGrant<S, L>>,
+        pub web: Map<L, StorageGrant<W, S>>,
+        pub table: Map<(Drawer<S, L>, K), V>,
+    }
+
+    pub ghost struct World<L, P, N, W, B, S, K, V> {
+        pub ledger: LedgerView<L, P, N, W, B, S>,
+        pub issued: Seq<Issued<L, P, S>>,
+        pub private: Threads<L, W, S, K, V>,
+        pub public: Threads<L, W, S, K, V>,
+    }
+
+    /// `states[i]` is before and `states[i + 1]` after `events[i]`.
+    pub ghost struct Run<L, P, N, W, B, S, K, V> {
+        pub events: Seq<Event<L, P, N, W, B, S, K, V>>,
+        pub states: Seq<World<L, P, N, W, B, S, K, V>>,
+    }
+
+    /// What the actor of an event gets back.
+    pub ghost enum Out<L, P, S, V> {
+        /// Of a ledger operation; empty if it is refused or issues nothing. `done`: whether it changed the records.
+        Issued { grants: Seq<Issued<L, P, S>>, done: bool },
+        Refused,
+        /// `None`: no such entry, or the reply to a change.
+        Value(Option<V>),
+        Nothing,
+    }
+
+    // --- the access rules, as functions of the state
+
+    /// Where a message acts; `None`: it is refused.
+    pub open spec fn drawer<L, P, W, S, K, V>(t: Threads<L, W, S, K, V>, stamp: Issued<L, P, S>, ask: Ask<W, S>)
+        -> Option<Drawer<S, L>> {
+        match ask {
+            Ask::Net(req) => match net_route_spec(t.net, stamp.scope, req) {
+                RouteSpec::Partition(key) => Some(Drawer::Net(key)),
+                RouteSpec::Drop => None,
+            },
+            // `Clone` copies the session storage of all sites of a webview: see `run_ok`.
+            Ask::Web(req) => if req is Data && storage_may_send_spec(t.web, stamp.scope, req) {
+                let (top, site) = storage_partition(t.web[stamp.scope]);
+                Some(Drawer::Web(top, site))
+            } else { None },
+            Ask::Keyed(claimed) => match storage_key_part_spec(stamp.partition.1, stamp.partition.2, claimed) {
+                Some(top) => Some(Drawer::Keyed(top, claimed)),
+                None => None,
+            },
+        }
+    }
+
+    pub open spec fn table_after<L, S, K, V>(t: Map<(Drawer<S, L>, K), V>, d: Drawer<S, L>, op: TableOp<K, V>)
+        -> Map<(Drawer<S, L>, K), V> {
+        match op {
+            TableOp::Read(_) => t,
+            TableOp::Write(k, v) => t.insert((d, k), v),
+            TableOp::Remove(k) => t.remove((d, k)),
+        }
+    }
+
+    pub open spec fn table_reply<L, S, K, V>(t: Map<(Drawer<S, L>, K), V>, d: Drawer<S, L>, op: TableOp<K, V>) -> Option<V> {
+        match op { TableOp::Read(k) => if t.contains_key((d, k)) { Some(t[(d, k)]) } else { None }, _ => None }
+    }
+
+    pub open spec fn threads_of<L, P, N, W, B, S, K, V>(w: World<L, P, N, W, B, S, K, V>, private: bool) -> Threads<L, W, S, K, V> {
+        if private { w.private } else { w.public }
+    }
+
+    /// The threads for the other kind of browsing do not change.
+    pub open spec fn only_threads<L, P, N, W, B, S, K, V>(a: World<L, P, N, W, B, S, K, V>, b: World<L, P, N, W, B, S, K, V>, private: bool)
+        -> bool {
+        a.ledger == b.ledger && a.issued == b.issued && threads_of(a, !private) == threads_of(b, !private)
+    }
+
+    pub open spec fn next<L, P, N, W, B, S, K, V>(a: World<L, P, N, W, B, S, K, V>, e: Event<L, P, N, W, B, S, K, V>,
+        b: World<L, P, N, W, B, S, K, V>) -> bool {
+        match e.act {
+            Act::Ledger(step) => b == (World { ledger: a.ledger.after(step), issued: a.issued + a.ledger.issued(step), ..a }),
+            Act::Told(ScopeMessage::Grant { issued, webview, document, reads_files }) => {
+                let private = issued.partition.0;
+                let (old, new) = (threads_of(a, private), threads_of(b, private));
+                &&& only_threads(a, b, private) && new.table == old.table
+                &&& new.net == net_granted(old.net, issued.scope, issued.partition.1, issued.partition.2, document, reads_files)
+                &&& storage_granted(old.web, new.web, issued.scope, webview, issued.partition.1, issued.partition.2)
+            },
+            // Both kinds of threads: a scope only has channels to one.
+            Act::Told(ScopeMessage::Closed(scope)) => b == (World {
+                private: Threads { net: a.private.net.remove(scope), web: a.private.web.remove(scope), ..a.private },
+                public: Threads { net: a.public.net.remove(scope), web: a.public.web.remove(scope), ..a.public },
+                ..a
+            }),
+            Act::Ask { stamp, ask, op } => {
+                let private = stamp.partition.0;
+                let (old, new) = (threads_of(a, private), threads_of(b, private));
+                &&& only_threads(a, b, private) && new.net == old.net && new.web == old.web
+                &&& new.table == (match drawer(old, stamp, ask) { Some(d) => table_after(old.table, d, op), None => old.table })
+            },
+        }
+    }
+
+    pub open spec fn out<L, P, N, W, B, S, K, V>(w: World<L, P, N, W, B, S, K, V>, e: Event<L, P, N, W, B, S, K, V>) -> Out<L, P, S, V> {
+        match e.act {
+            Act::Ledger(step) => Out::Issued { grants: w.ledger.issued(step), done: w.ledger.after(step) != w.ledger },
+            Act::Told(_) => Out::Nothing,
+            Act::Ask { stamp, ask, op } => {
+                let t = threads_of(w, stamp.partition.0);
+                match drawer(t, stamp, ask) { Some(d) => Out::Value(table_reply(t.table, d, op)), None => Out::Refused }
+            },
+        }
+    }
+
+    // --- which events can happen
+
+    /// What the sender may cause. For scripts, the ids in the message are only claims; the ledger's own
+    /// check of them is used here. `ns`: the namespace that a pipeline id is in.
+    pub open spec fn actor_ok<L, P, N, W, B, S, K, V>(w: World<L, P, N, W, B, S, K, V>, e: Event<L, P, N, W, B, S, K, V>,
+        ns: spec_fn(P) -> N) -> bool {
+        match (e.by, e.act) {
+            (Actor::Script(el), Act::Ledger(step)) => match step {
+                LedgerStep::OpenChild { parent, pipeline, .. } => {
+                    &&& w.ledger.senders.source_ok(el, parent, MessageClass::Documents)
+                    &&& !w.ledger.senders.homes.contains_key(pipeline)
+                    &&& w.ledger.senders.namespaces.contains_key(ns(pipeline)) && w.ledger.senders.namespaces[ns(pipeline)] == el
+                },
+                LedgerStep::OpenPopup { opener, .. } => w.ledger.senders.source_ok(el, opener, MessageClass::Documents),
+                LedgerStep::OpenWorker { pipeline, .. } => w.ledger.senders.source_ok(el, pipeline, MessageClass::Documents),
+                LedgerStep::AddServiceWorkers { pipeline, .. } => w.ledger.senders.source_ok(el, pipeline, MessageClass::Documents),
+                // For an iframe the script makes the id, in one of its namespaces. For a navigation the
+                // constellation does, in a namespace of its own. Looser than the code: any target.
+                LedgerStep::Open { pipeline, plan, .. } => w.ledger.senders.namespaces.contains_key(ns(pipeline)) ==> {
+                    &&& w.ledger.senders.namespaces[ns(pipeline)] == el && !w.ledger.senders.homes.contains_key(pipeline)
+                    &&& plan.parent_spec() is Some
+                    &&& w.ledger.senders.source_ok(el, plan.parent_spec().unwrap(), MessageClass::Documents)
+                },
+                // Looser than the code: any document.
+                LedgerStep::ClosePipeline { .. } => true,
+                _ => false,
+            },
+            (Actor::Script(el), Act::Ask { stamp, .. }) => w.issued.contains(stamp)
+                && (stamp.holder == Holder::<L, P>::Loop(el) || (stamp.holder is Document && stamp.holder->Document_0 == el)),
+            (Actor::Worker(scope), Act::Ask { stamp, .. }) => w.issued.contains(stamp) && stamp.holder is Worker && stamp.scope == scope,
+            // Only scripts open the initial document of an iframe, or use an id in their namespaces.
+            (Actor::Constellation, Act::Ledger(step)) => match step {
+                LedgerStep::OpenChild { .. } => false,
+                LedgerStep::Open { pipeline, .. } => !w.ledger.senders.namespaces.contains_key(ns(pipeline)),
+                _ => true,
+            },
+            (Actor::Constellation, Act::Told(message)) => message is Grant ==> w.issued.contains(message->issued),
+            _ => false,
+        }
+    }
+
+    /// Ids that the constellation makes were never used. Those of pipelines are in namespaces that no
+    /// event loop has.
+    pub open spec fn new_ids<L, P, N, W, B, S>(s: LedgerView<L, P, N, W, B, S>, step: LedgerStep<L, P, N, W, B, S>, ns: spec_fn(P) -> N) -> bool {
+        match step {
+            LedgerStep::AddLoop { event_loop, namespace, .. } => !s.used.contains(event_loop) && !s.senders.namespaces.contains_key(namespace),
+            LedgerStep::AddNamespace { namespace, .. } => !s.senders.namespaces.contains_key(namespace),
+            LedgerStep::AddWorkers { workers } => !s.used.contains(workers),
+            LedgerStep::AddServiceWorkers { workers, .. } => !s.used.contains(workers),
+            LedgerStep::OpenWorker { scope, .. } => !s.used.contains(scope),
+            LedgerStep::Open { pipeline, scope, .. } => !s.used.contains(scope)
+                && (!s.senders.namespaces.contains_key(ns(pipeline)) ==> s.is_new_pipeline(pipeline)),
+            LedgerStep::OpenPopup { pipeline, scope, .. } => !s.used.contains(scope) && s.is_new_pipeline(pipeline)
+                && !s.senders.namespaces.contains_key(ns(pipeline)),
+            _ => true,
+        }
+    }
+
+    /// A possible history from the start of the browser, with the split setting on.
+    pub open spec fn run_ok<L, P, N, W, B, S, K, V>(r: Run<L, P, N, W, B, S, K, V>, ns: spec_fn(P) -> N) -> bool {
+        let nothing = Threads::<L, W, S, K, V> { net: Map::empty(), web: Map::empty(), table: Map::empty() };
+        &&& r.states.len() == r.events.len() + 1
+        &&& r.states[0] == (World { ledger: empty_ledger::<L, P, N, W, B, S>(true), issued: Seq::empty(), private: nothing, public: nothing })
+        &&& forall|i: int| 0 <= i < r.events.len() ==> {
+            &&& next(r.states[i], #[trigger] r.events[i], r.states[i + 1])
+            &&& actor_ok(r.states[i], r.events[i], ns)
+            &&& r.events[i].act is Ledger ==> step_is_wf(r.events[i].act->Ledger_0) && new_ids(r.states[i].ledger, r.events[i].act->Ledger_0, ns)
+            // EXCLUDED: copying session storage to a popup, which copies that of all sites.
+            &&& r.events[i].act is Ask && r.events[i].act->Ask_ask is Web ==> !(r.events[i].act->Ask_ask->Web_0 is Clone)
+        }
+    }
+
+    // --- what is B's
+
+    /// B is one partition: (private browsing, top-level site, site), neither opaque. Everything else is "A".
+    pub open spec fn is_partition<S>(b: LoopGrant<S>) -> bool { b.1 is Some && b.2 is Some }
+
+    pub open spec fn in_b<L, P, N, W, B, S>(s: LedgerView<L, P, N, W, B, S>, p: P, b: LoopGrant<S>) -> bool {
+        s.pipelines.contains_key(p) && (s.pipelines[p].private, s.pipelines[p].top, s.pipelines[p].site) == b
+    }
+
+    /// The event loop is given a channel of B at some time in the run.
+    pub open spec fn hosts_b<L, P, N, W, B, S, K, V>(r: Run<L, P, N, W, B, S, K, V>, el: L, b: LoopGrant<S>) -> bool {
+        exists|i: int| 0 <= i < r.states.last().issued.len() && (#[trigger] r.states.last().issued[i]).partition == b
+            && r.states.last().issued[i].holder is Document && r.states.last().issued[i].holder->Document_0 == el
+    }
+
+    /// The `i`-th event is one of B's: an event loop of B causes it, or it acts on a document, event loop
+    /// or channel of B, or opens a document or worker in B, WHOEVER CAUSES IT. So if others navigate to
+    /// B or close a document of B, that counts as B's and the theorems say nothing about it.
+    pub open spec fn is_bs<L, P, N, W, B, S, K, V>(r: Run<L, P, N, W, B, S, K, V>, i: int, b: LoopGrant<S>) -> bool {
+        let s = r.states[i].ledger;
+        r.events[i].by is Script && hosts_b(r, r.events[i].by->Script_0, b) || match r.events[i].act {
+            Act::Ledger(step) => match step {
+                LedgerStep::AddLoop { event_loop, .. } => hosts_b(r, event_loop, b),
+                LedgerStep::CloseSender { sender } => hosts_b(r, sender, b),
+                LedgerStep::Open { plan, .. } => s.place(plan) == b,
+                LedgerStep::OpenChild { parent, .. } => in_b(s, parent, b),
+                LedgerStep::OpenPopup { opener, .. } => in_b(s, opener, b),
+                LedgerStep::OpenWorker { pipeline, .. } => in_b(s, pipeline, b),
+                // These are first-party, also for a frame of B's site in a page of A.
+                LedgerStep::AddServiceWorkers { pipeline, .. } => s.pipelines.contains_key(pipeline)
+                    && !s.pipelines[pipeline].private && (false, s.pipelines[pipeline].site, s.pipelines[pipeline].site) == b,
+                LedgerStep::ClosePipeline { pipeline } => in_b(s, pipeline, b),
+                _ => false,
+            },
+            Act::Told(ScopeMessage::Grant { issued, .. }) => issued.partition == b,
+            Act::Told(ScopeMessage::Closed(scope)) => exists|k: int| 0 <= k < r.states[i].issued.len()
+                && (#[trigger] r.states[i].issued[k]).scope == scope && r.states[i].issued[k].partition == b,
+            Act::Ask { stamp, .. } => stamp.partition == b,
+        }
+    }
+
+    /// The entry is in both maps and the same, or in neither.
+    pub open spec fn same_at<X, Y>(m: Map<X, Y>, n: Map<X, Y>, x: X) -> bool {
+        m.contains_key(x) == n.contains_key(x) && (m.contains_key(x) ==> m[x] == n[x])
+    }
+
+    /// Everything that decides what B gets is the same in both states.
+    /// `r`: only says which event loops are B's.
+    pub open spec fn same_for_b<L, P, N, W, B, S, K, V>(r: Run<L, P, N, W, B, S, K, V>, b: LoopGrant<S>,
+        x: World<L, P, N, W, B, S, K, V>, y: World<L, P, N, W, B, S, K, V>) -> bool {
+        let s = x.ledger;
+        let t = y.ledger;
+        let old = threads_of(x, b.0);
+        let new = threads_of(y, b.0);
+        // B's documents: none is added, lost or changed.
+        &&& forall|p: P| (#[trigger] in_b(t, p, b)) == in_b(s, p, b)
+        &&& forall|p: P| #[trigger] in_b(s, p, b) ==> t.pipelines[p] == s.pipelines[p] && same_at(s.senders.homes, t.senders.homes, p)
+        // B's event loops, what they are bound to, and the namespaces of their ids.
+        &&& forall|el: L| #[trigger] hosts_b(r, el, b) ==> same_at(s.loops, t.loops, el)
+            && s.senders.loops.contains(el) == t.senders.loops.contains(el)
+        &&& forall|n: N| #[trigger] s.senders.namespaces.contains_key(n) && hosts_b(r, s.senders.namespaces[n], b) ==>
+            same_at(s.senders.namespaces, t.senders.namespaces, n)
+        // The grants for B's scopes, at the threads.
+        &&& forall|k: int| 0 <= k < x.issued.len() && (#[trigger] x.issued[k]).partition == b ==>
+            same_at(old.net, new.net, x.issued[k].scope) && same_at(old.web, new.web, x.issued[k].scope)
+        // B's stored entries.
+        &&& forall|d: Drawer<S, L>, k: K| #[trigger] is_bs_entry(d, k, b) ==> same_at(old.table, new.table, (d, k))
+    }
+
+    pub open spec fn is_bs_entry<S, L, K>(d: Drawer<S, L>, k: K, b: LoopGrant<S>) -> bool { is_bs_drawer(d, b) }
+
+    pub open spec fn is_bs_drawer<S, L>(d: Drawer<S, L>, b: LoopGrant<S>) -> bool {
+        let top = canon_top(b.1.unwrap(), b.2.unwrap());
+        d == Drawer::<S, L>::Net(PartitionKey::Site(b.1.unwrap(), b.2.unwrap())) || d == Drawer::<S, L>::Web(top, b.2)
+            || d == Drawer::<S, L>::Keyed(top, b.2)
+    }
+
+    /// Whether the ledger does this, instead of refusing.
+    pub open spec fn succeeds<L, P, N, W, B, S>(s: LedgerView<L, P, N, W, B, S>, step: LedgerStep<L, P, N, W, B, S>) -> bool {
+        match step {
+            LedgerStep::Open { event_loop, pipeline, scope, plan, .. } => s.open_ok(event_loop, pipeline, scope, plan),
+            LedgerStep::OpenChild { parent, pipeline, .. } => s.child_ok(parent, pipeline),
+            LedgerStep::OpenPopup { opener, pipeline, scope, .. } => s.popup_ok(opener, pipeline, scope),
+            LedgerStep::OpenWorker { pipeline, scope } => s.worker_ok(pipeline, scope),
+            LedgerStep::AddServiceWorkers { workers, pipeline } => s.service_workers_ok(workers, pipeline),
+            _ => true,
+        }
+    }
+
+    /// An operation by which B gets something: from one of its documents, or a new document in one of
+    /// its event loops.
+    pub open spec fn asks_for_b<L, P, N, W, B, S, K, V>(r: Run<L, P, N, W, B, S, K, V>, s: LedgerView<L, P, N, W, B, S>,
+        step: LedgerStep<L, P, N, W, B, S>, ns: spec_fn(P) -> N, b: LoopGrant<S>) -> bool {
+        match step {
+            // If a script chooses the id, it is one of B's.
+            LedgerStep::Open { event_loop, plan, pipeline, .. } => s.place(plan) == b && hosts_b(r, event_loop, b)
+                && (s.senders.namespaces.contains_key(ns(pipeline)) ==> hosts_b(r, s.senders.namespaces[ns(pipeline)], b)),
+            // Script chooses the id, in a namespace of its event loop.
+            LedgerStep::OpenChild { parent, pipeline, .. } => in_b(s, parent, b) && s.senders.namespaces.contains_key(ns(pipeline))
+                && s.senders.namespaces[ns(pipeline)] == s.pipelines[parent].event_loop,
+            LedgerStep::OpenPopup { opener, .. } => in_b(s, opener, b),
+            LedgerStep::OpenWorker { pipeline, .. } => in_b(s, pipeline, b),
+            LedgerStep::AddServiceWorkers { pipeline, .. } => in_b(s, pipeline, b),
+            _ => false,
+        }
+    }
+
+
+    // --- a run seen as operations of the ledger
+
+    pub open spec fn ledger_steps<L, P, N, W, B, S, K, V>(r: Run<L, P, N, W, B, S, K, V>, n: nat) -> Seq<LedgerStep<L, P, N, W, B, S>>
+        decreases n,
+    {
+        if n == 0 { Seq::empty() } else {
+            match r.events[n - 1].act {
+                Act::Ledger(step) => ledger_steps(r, (n - 1) as nat).push(step),
+                _ => ledger_steps(r, (n - 1) as nat),
+            }
+        }
+    }
+
+    proof fn lemma_run_is_ledger_run<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>, n: nat)
+        requires run_ok(r, ns), n <= r.events.len(),
+        ensures
+            steps_are_wf(ledger_steps(r, n)),
+            r.states[n as int].ledger == ledger_run(true, ledger_steps(r, n)),
+            r.states[n as int].issued == ledger_issued(true, ledger_steps(r, n)),
+            r.states[n as int].ledger.inv(), r.states[n as int].ledger.split,
+        decreases n,
+    {
+        if n > 0 {
+            let i = n - 1;
+            lemma_run_is_ledger_run(ns, r, i as nat);
+            assert(next(r.states[i], r.events[i], r.states[i + 1]));
+            if let Act::Ledger(step) = r.events[i].act {
+                let before = ledger_steps(r, i as nat);
+                assert(step_is_wf(step));
+                assert(before.push(step).drop_last() =~= before && before.push(step).last() == step);
+                assert forall|k: int| 0 <= k < before.push(step).len() implies step_is_wf(#[trigger] before.push(step)[k]) by {
+                    if k < before.len() { assert(before.push(step)[k] == before[k]); }
+                }
+            }
+        }
+        lemma_ledger_run(true, ledger_steps(r, n));
+    }
+
+    /// What was issued stays issued.
+    proof fn lemma_issued_grows<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>, i: int, j: int)
+        requires run_ok(r, ns), 0 <= i <= j <= r.events.len(),
+        ensures
+            r.states[i].issued.len() <= r.states[j].issued.len(),
+            forall|k: int| 0 <= k < r.states[i].issued.len() ==> #[trigger] r.states[i].issued[k] == r.states[j].issued[k],
+        decreases j - i,
+    {
+        if i < j {
+            lemma_issued_grows(ns, r, i, j - 1);
+            assert(next(r.states[j - 1], r.events[j - 1], r.states[j - 1 + 1]));
+        }
+    }
+
+    /// Two grants that were issued at any time do not disagree.
+    proof fn lemma_issued_agree<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>, i: int, j: int, k: int, l: int)
+        requires
+            run_ok(r, ns), 0 <= i <= r.events.len(), 0 <= j <= r.events.len(),
+            0 <= k < r.states[i].issued.len(), 0 <= l < r.states[j].issued.len(),
+        ensures issued_consistent(true, r.states[i].issued[k], r.states[j].issued[l]),
+    {
+        let n = r.events.len();
+        lemma_issued_grows(ns, r, i, n as int);
+        lemma_issued_grows(ns, r, j, n as int);
+        lemma_run_is_ledger_run(ns, r, n);
+        lemma_ledger_run(true, ledger_steps(r, n));
+        let all = ledger_issued(true, ledger_steps(r, n));
+        assert(all[k] == r.states[i].issued[k] && all[l] == r.states[j].issued[l]);
+    }
+
+    /// The event loop of a document of B is one of B's.
+    proof fn lemma_bs_document_is_in_bs_loop<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>,
+        b: LoopGrant<S>, i: int, p: P)
+        requires run_ok(r, ns), 0 <= i <= r.events.len(), in_b(r.states[i].ledger, p, b),
+        ensures hosts_b(r, r.states[i].ledger.pipelines[p].event_loop, b),
+    {
+        lemma_run_is_ledger_run(ns, r, i as nat);
+        lemma_open_pipeline_was_issued(true, ledger_steps(r, i as nat), p);
+        let issued = r.states[i].issued;
+        let record = r.states[i].ledger.pipelines[p];
+        let k = choose|k: int| 0 <= k < issued.len() && #[trigger] is_grant_of(issued[k], record);
+        lemma_issued_grows(ns, r, i, r.events.len() as int);
+        assert(r.states.last().issued[k] == issued[k]);
+    }
+
+    // --- what the threads hold
+
+    pub open spec fn issued_for<L, P, S>(issued: Seq<Issued<L, P, S>>, scope: L, partition: LoopGrant<S>) -> bool {
+        exists|k: int| 0 <= k < issued.len() && (#[trigger] issued[k]).scope == scope && issued[k].partition == partition
+    }
+
+    pub open spec fn key_issued_for<L, P, S>(issued: Seq<Issued<L, P, S>>, scope: L, private: bool, key: PartitionKey<S, L>) -> bool {
+        exists|k: int| 0 <= k < issued.len() && (#[trigger] issued[k]).scope == scope && issued[k].partition.0 == private
+            && key == key_from_grant(scope, issued[k].partition.1, issued[k].partition.2)
+    }
+
+    /// The threads only have grants that were issued for this kind of browsing.
+    pub open spec fn threads_hold_issued<L, P, N, W, B, S, K, V>(w: World<L, P, N, W, B, S, K, V>, private: bool) -> bool {
+        let t = threads_of(w, private);
+        &&& forall|scope: L| #[trigger] t.net.contains_key(scope) ==> key_issued_for(w.issued, scope, private, t.net[scope].key)
+        &&& forall|scope: L| #[trigger] t.web.contains_key(scope) ==>
+            issued_for(w.issued, scope, (private, t.web[scope].top, t.web[scope].site))
+    }
+
+    proof fn lemma_issued_for_stays<L, P, S>(old: Seq<Issued<L, P, S>>, new: Seq<Issued<L, P, S>>, scope: L, partition: LoopGrant<S>)
+        requires issued_for(old, scope, partition),
+        ensures issued_for(old + new, scope, partition),
+    {
+        let k = choose|k: int| 0 <= k < old.len() && (#[trigger] old[k]).scope == scope && old[k].partition == partition;
+        assert((old + new)[k] == old[k]);
+    }
+
+    proof fn lemma_threads_hold_issued<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>, n: nat, private: bool)
+        requires run_ok(r, ns), n <= r.events.len(),
+        ensures threads_hold_issued(r.states[n as int], private),
+        decreases n,
+    {
+        if n > 0 {
+            let i = n - 1;
+            lemma_threads_hold_issued(ns, r, i as nat, private);
+            let (x, y, e) = (r.states[i], r.states[i + 1], r.events[i]);
+            assert(next(x, e, y) && actor_ok(x, e, ns));
+            let (old, new) = (threads_of(x, private), threads_of(y, private));
+            match e.act {
+                Act::Ledger(step) => {
+                    assert(new == old);
+                    assert forall|scope: L| #[trigger] new.net.contains_key(scope) implies
+                            key_issued_for(y.issued, scope, private, new.net[scope].key) by {
+                        let k = choose|k: int| 0 <= k < x.issued.len() && (#[trigger] x.issued[k]).scope == scope
+                            && x.issued[k].partition.0 == private
+                            && old.net[scope].key == key_from_grant(scope, x.issued[k].partition.1, x.issued[k].partition.2);
+                        assert(y.issued[k] == x.issued[k]);
+                    }
+                    assert forall|scope: L| #[trigger] new.web.contains_key(scope) implies
+                        issued_for(y.issued, scope, (private, new.web[scope].top, new.web[scope].site)) by {
+                        lemma_issued_for_stays(x.issued, x.ledger.issued(step), scope, (private, old.web[scope].top, old.web[scope].site));
+                    }
+                },
+                Act::Told(ScopeMessage::Grant { issued, .. }) => {
+                    if issued.partition.0 == private {
+                        let k = choose|k: int| 0 <= k < x.issued.len() && x.issued[k] == issued;
+                        assert(x.issued[k].scope == issued.scope);
+                        assert(issued_for(y.issued, issued.scope, (private, issued.partition.1, issued.partition.2)));
+                        assert forall|scope: L| #[trigger] new.net.contains_key(scope) implies
+                            key_issued_for(y.issued, scope, private, new.net[scope].key) by {
+                            if old.net.contains_key(scope) {
+                                assert(new.net[scope] == old.net[scope]);
+                            } else {
+                                assert(scope == issued.scope);
+                            }
+                        }
+                        assert forall|scope: L| #[trigger] new.web.contains_key(scope) implies
+                            issued_for(y.issued, scope, (private, new.web[scope].top, new.web[scope].site)) by {
+                            if scope != issued.scope { assert(old.web.contains_key(scope)); }
+                        }
+                    } else {
+                        assert(new == old);
+                    }
+                },
+                Act::Told(ScopeMessage::Closed(_)) => {
+                    assert forall|scope: L| #[trigger] new.net.contains_key(scope) implies
+                            key_issued_for(y.issued, scope, private, new.net[scope].key) by {
+                        assert(old.net.contains_key(scope));
+                    }
+                    assert forall|scope: L| #[trigger] new.web.contains_key(scope) implies
+                        issued_for(y.issued, scope, (private, new.web[scope].top, new.web[scope].site)) by {
+                        assert(old.web.contains_key(scope));
+                    }
+                },
+                Act::Ask { stamp, .. } => {
+                    assert(new.net == old.net && new.web == old.web);
+                    assert forall|scope: L| #[trigger] new.net.contains_key(scope) implies
+                            key_issued_for(y.issued, scope, private, new.net[scope].key) by {
+                        assert(old.net.contains_key(scope));
+                    }
+                },
+            }
+        }
+    }
+
+    /// A request acts on B's entries only if its channel is of B's partition.
+    proof fn lemma_drawer_is_own<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>,
+        b: LoopGrant<S>, i: int, stamp: Issued<L, P, S>, ask: Ask<W, S>)
+        requires
+            is_partition(b), run_ok(r, ns), 0 <= i <= r.events.len(), r.states[i].issued.contains(stamp),
+            stamp.partition.0 == b.0, drawer(threads_of(r.states[i], b.0), stamp, ask) is Some,
+        ensures is_bs_drawer(drawer(threads_of(r.states[i], b.0), stamp, ask).unwrap(), b) <==> stamp.partition == b,
+    {
+        let w = r.states[i];
+        let t = threads_of(w, b.0);
+        lemma_threads_hold_issued(ns, r, i as nat, b.0);
+        let k = choose|k: int| 0 <= k < w.issued.len() && w.issued[k] == stamp;
+        match ask {
+            Ask::Net(_) => {
+                assert(t.net.contains_key(stamp.scope));
+                let l = choose|l: int| 0 <= l < w.issued.len() && (#[trigger] w.issued[l]).scope == stamp.scope
+                    && w.issued[l].partition.0 == b.0
+                    && t.net[stamp.scope].key == key_from_grant(stamp.scope, w.issued[l].partition.1, w.issued[l].partition.2);
+                lemma_issued_agree(ns, r, i, i, k, l);
+            },
+            Ask::Web(_) => {
+                assert(t.web.contains_key(stamp.scope));
+                let g = t.web[stamp.scope];
+                let l = choose|l: int| 0 <= l < w.issued.len() && (#[trigger] w.issued[l]).scope == stamp.scope
+                    && w.issued[l].partition == (b.0, g.top, g.site);
+                lemma_issued_agree(ns, r, i, i, k, l);
+            },
+            Ask::Keyed(_) => {},
+        }
+    }
+
+    // --- one event
+
+    /// The records of B, after an operation that is not one of B's.
+    proof fn lemma_ledger_step_of_others<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>,
+        b: LoopGrant<S>, i: int)
+        requires is_partition(b), run_ok(r, ns), 0 <= i < r.events.len(), !is_bs(r, i, b), r.events[i].act is Ledger,
+        ensures same_for_b(r, b, r.states[i], r.states[i + 1]),
+    {
+        let (x, y, e) = (r.states[i], r.states[i + 1], r.events[i]);
+        let step = e.act->Ledger_0;
+        let (s, t) = (x.ledger, y.ledger);
+        assert(next(x, e, y) && actor_ok(x, e, ns) && step_is_wf(step) && new_ids(s, step, ns));
+        lemma_run_is_ledger_run(ns, r, i as nat);
+        lemma_run_is_ledger_run(ns, r, (i + 1) as nat);
+        assert(forall|p: P| #[trigger] s.pipelines.contains_key(p) ==> s.record_inv(p));
+        assert forall|p: P| #[trigger] in_b(s, p, b) implies hosts_b(r, s.pipelines[p].event_loop, b) by {
+            lemma_bs_document_is_in_bs_loop(ns, r, b, i, p);
+        }
+        // An event loop of B gets no other document.
+        if step is Open && s.issued(step).len() > 0 {
+            let el = step->Open_event_loop;
+            if hosts_b(r, el, b) {
+                let all = r.states.last().issued;
+                let l = choose|l: int| 0 <= l < all.len() && (#[trigger] all[l]).partition == b && all[l].holder is Document
+                    && all[l].holder->Document_0 == el;
+                let k = x.issued.len() as int;
+                assert(y.issued[k] == s.issued(step)[0]);
+                lemma_issued_agree(ns, r, i + 1, r.events.len() as int, k, l);
+                assert(false);
+            }
+        }
+        if step is OpenPopup && s.issued(step).len() > 0 {
+            assert(s.record_inv(step->OpenPopup_opener));
+        }
+    }
+
+    /// An event that is not one of B's changes nothing for B.
+    proof fn lemma_event_of_others<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>,
+        b: LoopGrant<S>, i: int)
+        requires is_partition(b), run_ok(r, ns), 0 <= i < r.events.len(), !is_bs(r, i, b),
+        ensures same_for_b(r, b, r.states[i], r.states[i + 1]),
+    {
+        let (x, y, e) = (r.states[i], r.states[i + 1], r.events[i]);
+        assert(next(x, e, y) && actor_ok(x, e, ns));
+        let (old, new) = (threads_of(x, b.0), threads_of(y, b.0));
+        match e.act {
+            Act::Ledger(_) => { lemma_ledger_step_of_others(ns, r, b, i); },
+            Act::Told(ScopeMessage::Grant { issued, .. }) => {
+                let k = choose|k: int| 0 <= k < x.issued.len() && x.issued[k] == issued;
+                assert forall|l: int| 0 <= l < x.issued.len() && (#[trigger] x.issued[l]).partition == b implies
+                    same_at(old.net, new.net, x.issued[l].scope) && same_at(old.web, new.web, x.issued[l].scope) by {
+                    lemma_issued_agree(ns, r, i, i, k, l);
+                    assert(x.issued[l].scope != issued.scope);
+                    if issued.partition.0 == b.0 {
+                        assert(old.web.contains_key(x.issued[l].scope) == new.web.contains_key(x.issued[l].scope));
+                    }
+                }
+            },
+            Act::Told(ScopeMessage::Closed(_)) => {},
+            Act::Ask { stamp, ask, op } => {
+                if stamp.partition.0 == b.0 && drawer(old, stamp, ask) is Some { lemma_drawer_is_own(ns, r, b, i, stamp, ask); }
+            },
+        }
+    }
+
+    proof fn lemma_same_for_b_chains<L, P, N, W, B, S, K, V>(r: Run<L, P, N, W, B, S, K, V>, b: LoopGrant<S>,
+        x: World<L, P, N, W, B, S, K, V>, y: World<L, P, N, W, B, S, K, V>, z: World<L, P, N, W, B, S, K, V>)
+        requires
+            same_for_b(r, b, x, y), same_for_b(r, b, y, z), x.issued.len() <= y.issued.len(),
+            forall|k: int| 0 <= k < x.issued.len() ==> #[trigger] x.issued[k] == y.issued[k],
+        ensures same_for_b(r, b, x, z),
+    {
+        assert forall|p: P| #[trigger] in_b(x.ledger, p, b) implies z.ledger.pipelines[p] == x.ledger.pipelines[p]
+            && same_at(x.ledger.senders.homes, z.ledger.senders.homes, p) by {
+            assert(in_b(y.ledger, p, b) == in_b(x.ledger, p, b));
+        }
+        assert forall|p: P| #[trigger] in_b(z.ledger, p, b) == in_b(x.ledger, p, b) by { assert(in_b(y.ledger, p, b) == in_b(x.ledger, p, b)); }
+        assert forall|n: N| #[trigger] x.ledger.senders.namespaces.contains_key(n) && hosts_b(r, x.ledger.senders.namespaces[n], b) implies
+            same_at(x.ledger.senders.namespaces, z.ledger.senders.namespaces, n) by { assert(y.ledger.senders.namespaces.contains_key(n)); }
+        assert forall|k: int| 0 <= k < x.issued.len() && (#[trigger] x.issued[k]).partition == b implies
+            same_at(threads_of(x, b.0).net, threads_of(z, b.0).net, x.issued[k].scope)
+                && same_at(threads_of(x, b.0).web, threads_of(z, b.0).web, x.issued[k].scope) by { assert(y.issued[k] == x.issued[k]); }
+    }
+
+    // --- the theorems
+
+    /// Between two events of B (`i` to `j`), whatever others do, in any number of events, changes
+    /// nothing for B.
+    pub proof fn theorem_others_change_nothing<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>,
+        b: LoopGrant<S>, i: int, j: int)
+        requires
+            is_partition(b), run_ok(r, ns), 0 <= i <= j <= r.events.len(),
+            forall|k: int| i <= k < j ==> !#[trigger] is_bs(r, k, b),
+        ensures same_for_b(r, b, r.states[i], r.states[j]),
+        decreases j - i,
+    {
+        if i < j {
+            theorem_others_change_nothing(ns, r, b, i, j - 1);
+            assert(!is_bs(r, j - 1, b));
+            lemma_event_of_others(ns, r, b, j - 1);
+            lemma_issued_grows(ns, r, i, j - 1);
+            lemma_same_for_b_chains(r, b, r.states[i], r.states[j - 1], r.states[j]);
+        }
+    }
+
+    /// So every request of B gets the same answer after them as before.
+    pub proof fn theorem_b_gets_the_same_answers<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>,
+        b: LoopGrant<S>, i: int, j: int, e: Event<L, P, N, W, B, S, K, V>)
+        requires
+            is_partition(b), run_ok(r, ns), 0 <= i <= j <= r.events.len(),
+            forall|k: int| i <= k < j ==> !#[trigger] is_bs(r, k, b),
+            e.act is Ask, e.act->Ask_stamp.partition == b, r.states[i].issued.contains(e.act->Ask_stamp),
+        ensures out(r.states[j], e) == out(r.states[i], e),
+    {
+        theorem_others_change_nothing(ns, r, b, i, j);
+        let (stamp, ask) = (e.act->Ask_stamp, e.act->Ask_ask);
+        let issued = r.states[i].issued;
+        let k = choose|k: int| 0 <= k < issued.len() && issued[k] == stamp;
+        assert(issued[k].partition == b);
+        let (old, new) = (threads_of(r.states[i], b.0), threads_of(r.states[j], b.0));
+        assert(same_at(old.net, new.net, stamp.scope) && same_at(old.web, new.web, stamp.scope));
+        assert(drawer(new, stamp, ask) == drawer(old, stamp, ask));
+        if let Some(d) = drawer(old, stamp, ask) {
+            lemma_drawer_is_own(ns, r, b, i, stamp, ask);
+            let k = match e.act->Ask_op { TableOp::Read(k) => k, TableOp::Write(k, _) => k, TableOp::Remove(k) => k };
+            assert(is_bs_entry(d, k, b));
+        }
+    }
+
+    /// An id that only B's script can use stays free.
+    proof fn lemma_bs_ids_stay_free<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>,
+        b: LoopGrant<S>, i: int, j: int, p: P)
+        requires
+            is_partition(b), run_ok(r, ns), 0 <= i <= j <= r.events.len(),
+            forall|k: int| i <= k < j ==> !#[trigger] is_bs(r, k, b),
+            r.states[i].ledger.is_new_pipeline(p), r.states[i].ledger.senders.namespaces.contains_key(ns(p)),
+            hosts_b(r, r.states[i].ledger.senders.namespaces[ns(p)], b),
+        ensures r.states[j].ledger.is_new_pipeline(p),
+        decreases j - i,
+    {
+        if i < j {
+            lemma_bs_ids_stay_free(ns, r, b, i, j - 1, p);
+            theorem_others_change_nothing(ns, r, b, i, j - 1);
+            let (x, y, e) = (r.states[j - 1], r.states[j - 1 + 1], r.events[j - 1]);
+            assert(next(x, e, y) && actor_ok(x, e, ns) && !is_bs(r, j - 1, b));
+            assert(same_at(r.states[i].ledger.senders.namespaces, x.ledger.senders.namespaces, ns(p)));
+            if let Act::Ledger(step) = e.act {
+                assert(new_ids(x.ledger, step, ns));
+                lemma_run_is_ledger_run(ns, r, (j - 1) as nat);
+            }
+        }
+    }
+
+    /// The ids that the constellation makes for an operation at `s` are still new at `t`.
+    pub open spec fn made_ids_are_new<L, P, N, W, B, S>(s: LedgerView<L, P, N, W, B, S>, t: LedgerView<L, P, N, W, B, S>,
+        step: LedgerStep<L, P, N, W, B, S>, ns: spec_fn(P) -> N) -> bool {
+        match step {
+            LedgerStep::Open { pipeline, scope, .. } => !t.used.contains(scope)
+                && (!s.senders.namespaces.contains_key(ns(pipeline)) ==> t.is_new_pipeline(pipeline)),
+            LedgerStep::OpenPopup { pipeline, scope, .. } => !t.used.contains(scope) && t.is_new_pipeline(pipeline),
+            LedgerStep::OpenWorker { scope, .. } => !t.used.contains(scope),
+            LedgerStep::AddServiceWorkers { workers, .. } => !t.used.contains(workers),
+            _ => true,
+        }
+    }
+
+    /// And they cannot make an operation of B refuse, or issue something else. Ids that the
+    /// constellation makes are assumed to be new, but those that B's script makes are proved to be
+    /// still free. Exception, for `Open`: if the page around the new document is not B's, closing it
+    /// makes the new document opaque, so the operation is no longer one for B (`place`).
+    pub proof fn theorem_others_cannot_make_b_refuse<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>,
+        b: LoopGrant<S>, i: int, j: int, step: LedgerStep<L, P, N, W, B, S>)
+        requires
+            is_partition(b), run_ok(r, ns), 0 <= i <= j <= r.events.len(),
+            forall|k: int| i <= k < j ==> !#[trigger] is_bs(r, k, b),
+            asks_for_b(r, r.states[i].ledger, step, ns, b), succeeds(r.states[i].ledger, step),
+            made_ids_are_new(r.states[i].ledger, r.states[j].ledger, step, ns),
+        ensures
+            step is Open && (step->Open_plan.parent_spec() is None || in_b(r.states[i].ledger, step->Open_plan.parent_spec().unwrap(), b))
+                ==> r.states[j].ledger.place(step->Open_plan) == b,
+            (step is Open ==> r.states[j].ledger.place(step->Open_plan) == b) ==> {
+                &&& succeeds(r.states[j].ledger, step)
+                &&& r.states[j].ledger.issued(step) == r.states[i].ledger.issued(step)
+            },
+    {
+        theorem_others_change_nothing(ns, r, b, i, j);
+        let (s, t) = (r.states[i].ledger, r.states[j].ledger);
+        lemma_run_is_ledger_run(ns, r, i as nat);
+        lemma_run_is_ledger_run(ns, r, j as nat);
+        match step {
+            LedgerStep::Open { event_loop, plan, pipeline, .. } => {
+                if s.senders.namespaces.contains_key(ns(pipeline)) {
+                    lemma_bs_ids_stay_free(ns, r, b, i, j, pipeline);
+                }
+                assert(same_at(s.loops, t.loops, event_loop));
+                if let Some(parent) = plan.parent_spec() { if in_b(s, parent, b) { assert(in_b(t, parent, b)); } }
+            },
+            LedgerStep::OpenChild { parent, pipeline, .. } => {
+                assert(in_b(t, parent, b));
+                lemma_bs_document_is_in_bs_loop(ns, r, b, i, parent);
+                assert(same_at(s.loops, t.loops, s.pipelines[parent].event_loop));
+                lemma_bs_ids_stay_free(ns, r, b, i, j, pipeline);
+            },
+            LedgerStep::OpenPopup { opener, .. } => {
+                assert(in_b(t, opener, b));
+                lemma_bs_document_is_in_bs_loop(ns, r, b, i, opener);
+                assert(same_at(s.loops, t.loops, s.pipelines[opener].event_loop));
+            },
+            LedgerStep::OpenWorker { pipeline, .. } => { assert(in_b(t, pipeline, b)); },
+            LedgerStep::AddServiceWorkers { pipeline, .. } => { assert(in_b(t, pipeline, b)); },
+            _ => {},
+        }
+    }
+
+    /// The own channels of an event loop are never of B.
+    proof fn lemma_own_channels_have_no_site<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>, n: nat, k: int)
+        requires run_ok(r, ns), n <= r.events.len(), 0 <= k < r.states[n as int].issued.len(), r.states[n as int].issued[k].holder is Loop,
+        ensures r.states[n as int].issued[k].partition.1 is None,
+        decreases n,
+    {
+        if n > 0 {
+            assert(next(r.states[n - 1], r.events[n - 1], r.states[n - 1 + 1]));
+            if k < r.states[n - 1].issued.len() { lemma_own_channels_have_no_site(ns, r, (n - 1) as nat, k); }
+        }
+    }
+
+    /// Nearly a restatement of `actor_ok`: which events of an event loop without channels of B count as
+    /// B's.
+    proof fn lemma_others_stay_out<L, P, N, W, B, S, K, V>(ns: spec_fn(P) -> N, r: Run<L, P, N, W, B, S, K, V>,
+        b: LoopGrant<S>, i: int, el: L)
+        requires
+            is_partition(b), run_ok(r, ns), 0 <= i < r.events.len(), r.events[i].by == Actor::<L>::Script(el), !hosts_b(r, el, b),
+            is_bs(r, i, b),
+        ensures
+            r.events[i].act is Ledger,
+            r.events[i].act->Ledger_0 is Open || r.events[i].act->Ledger_0 is ClosePipeline || r.events[i].act->Ledger_0 is AddServiceWorkers,
+    {
+        let (x, e) = (r.states[i], r.events[i]);
+        assert(next(x, e, r.states[i + 1]) && actor_ok(x, e, ns));
+        lemma_run_is_ledger_run(ns, r, i as nat);
+        match e.act {
+            Act::Ledger(step) => {
+                let from = match step {
+                    LedgerStep::OpenChild { parent, .. } => Some(parent),
+                    LedgerStep::OpenPopup { opener, .. } => Some(opener),
+                    LedgerStep::OpenWorker { pipeline, .. } => Some(pipeline),
+                    _ => None,
+                };
+                if let Some(p) = from {
+                    assert(x.ledger.record_inv(p));
+                    lemma_bs_document_is_in_bs_loop(ns, r, b, i, p);
+                }
+            },
+            Act::Told(_) => {},
+            Act::Ask { stamp, .. } => {
+                let k = choose|k: int| 0 <= k < x.issued.len() && x.issued[k] == stamp;
+                lemma_issued_grows(ns, r, i, r.events.len() as int);
+                if stamp.holder is Loop { lemma_own_channels_have_no_site(ns, r, i as nat, k); }
+                assert(r.states.last().issued[k] == stamp);
+                assert(stamp.holder is Document);
+            },
+        }
+    }
+
+    // --- the theorems are not empty
+
+    type WitnessRun = Run<int, int, int, u8, (), u8, int, int>;
+    type WitnessWorld = World<int, int, int, u8, (), u8, int, int>;
+    type WitnessEvent = Event<int, int, int, u8, (), u8, int, int>;
+
+    spec fn does(w: WitnessWorld, step: LedgerStep<int, int, int, u8, (), u8>) -> WitnessWorld {
+        World { ledger: w.ledger.after(step), issued: w.issued + w.ledger.issued(step), ..w }
+    }
+
+    /// The threads get the first grant for a scope, in webview 7.
+    spec fn told(w: WitnessWorld, issued: Issued<int, int, u8>, webviews: HashSet<u8>) -> WitnessWorld {
+        let (top, site) = (issued.partition.1, issued.partition.2);
+        World { public: Threads {
+            net: net_granted(w.public.net, issued.scope, top, site, site, false),
+            web: w.public.web.insert(issued.scope, StorageGrant { top, site, webviews }),
+            ..w.public
+        }, ..w }
+    }
+
+    spec fn wrote(w: WitnessWorld, site: u8, name: int, value: int) -> WitnessWorld {
+        let top = canon_top(2u8, site);
+        World { public: Threads { table: w.public.table.insert((Drawer::Web(top, Some(site)), name), value), ..w.public }, ..w }
+    }
+
+    spec fn load(parent: Option<int>, site: u8) -> DocumentPlan<int, u8> {
+        DocumentPlan { parent, private: false, document: document_site_spec(false, DocumentContent::Requested, Some(site)) }
+    }
+
+    spec fn issued_to(el: int, pipeline: int, scope: int, site: u8) -> Issued<int, int, u8> {
+        Issued { holder: Holder::Document(el, pipeline), scope, partition: (false, Some(2u8), Some(site)) }
+    }
+
+    spec fn ask(by: int, stamp: Issued<int, int, u8>, claimed: u8, op: TableOp<int, int>) -> WitnessEvent {
+        let request = StorageRequest::Data { webview: 7u8, claimed_site: Some(claimed) };
+        Event { by: Actor::Script(by), act: Act::Ask { stamp, ask: Ask::Web(request), op } }
+    }
+
+    spec fn tell(issued: Issued<int, int, u8>) -> WitnessEvent {
+        let message = ScopeMessage::Grant { issued, webview: 7u8, document: issued.partition.2, reads_files: false };
+        Event { by: Actor::Constellation, act: Act::Told(message) }
+    }
+
+    /// Namespace 0 is that of the constellation, 1 and 2 those of the event loops 1 and 2.
+    spec fn witness_namespace(pipeline: int) -> int { if pipeline < 101 { 0 } else if pipeline < 200 { 1 } else { 2 } }
+
+    /// A page of site 2 (B) in event loop 1 writes 9 to its localStorage, and its script loads an iframe
+    /// of site 1 (A), in event loop 2. A asks for B's entry, writes an entry of its own of the same name
+    /// and opens an iframe. Then B reads its entry.
+    spec fn witness_events() -> Seq<WitnessEvent> {
+        let (page, frame) = (issued_to(1, 100, 10, 2), issued_to(2, 101, 11, 1));
+        let by = Actor::Constellation::<int>;
+        seq![
+            Event { by, act: Act::Ledger(LedgerStep::AddLoop { event_loop: 1, namespace: 1, private: false }) },
+            Event { by, act: Act::Ledger(LedgerStep::Open { event_loop: 1, pipeline: 100, context: (7u8, ()), scope: 10, plan: load(None, 2) }) },
+            tell(page),
+            ask(1, page, 2, TableOp::Write(5, 9)),
+            Event { by, act: Act::Ledger(LedgerStep::AddLoop { event_loop: 2, namespace: 2, private: false }) },
+            Event { by: Actor::Script(1), act: Act::Ledger(LedgerStep::Open {
+                event_loop: 2, pipeline: 101, context: (7u8, ()), scope: 11, plan: load(Some(100), 1) }) },
+            tell(frame),
+            ask(2, frame, 2, TableOp::Write(5, 0)),
+            ask(2, frame, 1, TableOp::Write(5, 1)),
+            Event { by: Actor::Script(2), act: Act::Ledger(LedgerStep::OpenChild { parent: 101, pipeline: 201, context: (7u8, ()) }) },
+            ask(1, page, 2, TableOp::Read(5)),
+        ]
+    }
+
+    spec fn witness_states(webviews: HashSet<u8>) -> Seq<WitnessWorld> {
+        let e = witness_events();
+        let nothing = Threads { net: Map::empty(), web: Map::empty(), table: Map::empty() };
+        let w0 = World { ledger: empty_ledger(true), issued: Seq::empty(), private: nothing, public: nothing };
+        let w1 = does(w0, e[0].act->Ledger_0);
+        let w2 = does(w1, e[1].act->Ledger_0);
+        let w3 = told(w2, issued_to(1, 100, 10, 2), webviews);
+        let w4 = wrote(w3, 2, 5, 9);
+        let w5 = does(w4, e[4].act->Ledger_0);
+        let w6 = does(w5, e[5].act->Ledger_0);
+        let w7 = told(w6, issued_to(2, 101, 11, 1), webviews);
+        let w9 = wrote(w7, 1, 5, 1);
+        let w10 = does(w9, e[9].act->Ledger_0);
+        seq![w0, w1, w2, w3, w4, w5, w6, w7, w7, w9, w10, w10]
+    }
+
+    /// The run is possible, the events 6 to 9 are of others, B has an operation that succeeds, and B
+    /// reads what it wrote.
+    proof fn lemma_witness(webviews: HashSet<u8>)
+        requires webviews@ == Set::<u8>::empty().insert(7u8),
+        ensures ({
+            let r = Run { events: witness_events(), states: witness_states(webviews) };
+            let b = (false, Some(2u8), Some(2u8));
+            let ns = |p: int| witness_namespace(p);
+            let step = LedgerStep::OpenChild { parent: 100, pipeline: 102, context: (7u8, ()) };
+            &&& is_partition(b) && run_ok(r, ns) && r.events.len() == 11
+            &&& forall|k: int| 6 <= k < 10 ==> !#[trigger] is_bs(r, k, b)
+            &&& is_bs(r, 10, b) && out(r.states[10], r.events[10]) == Out::<int, int, u8, int>::Value(Some(9))
+            &&& out(r.states[7], r.events[7]) == Out::<int, int, u8, int>::Refused
+            &&& asks_for_b(r, r.states[6].ledger, step, ns, b) && succeeds(r.states[6].ledger, step)
+            &&& made_ids_are_new(r.states[6].ledger, r.states[10].ledger, step, ns)
+        }),
+    {
+        let r = Run { events: witness_events(), states: witness_states(webviews) };
+        let (e, w) = (r.events, r.states);
+        let b = (false, Some(2u8), Some(2u8));
+        let ns = |p: int| witness_namespace(p);
+        let (page, frame) = (issued_to(1, 100, 10, 2), issued_to(2, 101, 11, 1));
+        lemma_navigation_starts(false, DocumentContent::Requested, Some(2u8));
+        lemma_navigation_starts(false, DocumentContent::Requested, Some(1u8));
+        // What each operation issues.
+        assert(w[1].issued =~= seq![w[0].ledger.own_channels(1, false)]);
+        assert(w[1].ledger.admits_place(1, (false, Some(2u8), Some(2u8))));
+        assert(w[2].issued =~= w[1].issued.push(page));
+        assert(w[5].issued =~= w[2].issued.push(w[0].ledger.own_channels(2, false)));
+        assert(w[5].ledger.admits_place(2, (false, Some(2u8), Some(1u8))));
+        assert(w[6].issued =~= w[5].issued.push(frame));
+        assert(w[9].ledger.child_ok(101, 201));
+        assert(w[10].issued =~= w[6].issued);
+        assert(w[2].issued[1] == page && w[6].issued[1] == page && w[6].issued[3] == frame);
+        assert(w[11].issued =~= seq![w[0].ledger.own_channels(1, false), page, w[0].ledger.own_channels(2, false), frame]);
+        assert(hosts_b(r, 1, b)) by { assert(r.states.last().issued[1].partition == b); }
+        assert(!hosts_b(r, 2, b));
+        // What the threads answer.
+        assert(w[3].public.web[10].webviews@.contains(7u8));
+        assert(w[7].public.web[11].webviews@.contains(7u8));
+        assert(storage_granted(w[2].public.web, w[3].public.web, 10, 7u8, Some(2u8), Some(2u8)));
+        assert(storage_granted(w[6].public.web, w[7].public.web, 11, 7u8, Some(2u8), Some(1u8)));
+        assert forall|i: int| 0 <= i < e.len() implies next(w[i], #[trigger] e[i], w[i + 1]) && actor_ok(w[i], e[i], ns) by {
+            if i == 0 {} else if i == 1 {} else if i == 2 {} else if i == 3 {} else if i == 4 {} else if i == 5 {}
+            else if i == 6 {} else if i == 7 {} else if i == 8 {} else if i == 9 {} else { assert(i == 10); }
+        }
+        assert(run_ok(r, ns));
+    }
+
+    /// The set above exists.
+    fn witness_exists() {
+        let mut webviews: HashSet<u8> = HashSet::new();
+        webviews.insert(7u8);
+        proof { lemma_witness(webviews); }
+    }
 }
 
 } // verus!
