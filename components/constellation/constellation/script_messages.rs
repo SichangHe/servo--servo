@@ -755,7 +755,15 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             claims.push(origin_claim(origin.immutable()));
         }
         if let Some(url) = referrer_url(&load_data.referrer) {
-            claims.push(Claim::Url(registered_domain_name(url)));
+            // The document that starts the navigation can be another one than the source, which
+            // it replaces, e.g. that of a popup still at about:blank. The sender must host both.
+            let site = registered_domain_name(url);
+            let is_of_creator = load_data
+                .creator_pipeline_id
+                .is_some_and(|creator| self.grants.admits_url(creator, &site));
+            if !is_of_creator {
+                claims.push(Claim::Url(site));
+            }
         }
         // Skips the embedder's permission.
         claims.push(Claim::Fact(

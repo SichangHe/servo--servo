@@ -996,6 +996,15 @@ fn forged_messages(split: bool, kind: &str) {
             });
         },
         "navigate" => {
+            // Its own pipeline as the creator, but the origin or referrer of the page.
+            for kind in ["navigate", "navigate-with-referrer"] {
+                let forge = format!(
+                    "new TestBinding().forgeConstellationMessages('{kind}', '{frame}', \
+                     'http://a.test:{}/forged', false)",
+                    browser.port
+                );
+                browser.eval_in(page, "frames[0]", &forge);
+            }
             let navigate = "new TestBinding().forgeConstellationMessages('navigate', \
                             new TestBinding().pipelineId, location.origin + '/own', false)";
             browser.eval_in(page, "frames[0]", navigate);

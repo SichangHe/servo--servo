@@ -75,9 +75,12 @@ pub(super) fn send(
     };
 
     match kind {
-        "navigate" => send(Message::LoadUrl(
+        "navigate" | "navigate-with-referrer" => send(Message::LoadUrl(
             LoadData::new(
-                LoadOrigin::Script(MutableOrigin::new(origin).snapshot()),
+                LoadOrigin::Script(match kind {
+                    "navigate" => MutableOrigin::new(origin).snapshot(),
+                    _ => window.origin().snapshot(),
+                }),
                 url.clone(),
                 None,
                 Some(victim),
