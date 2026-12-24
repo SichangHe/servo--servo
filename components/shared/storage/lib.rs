@@ -2,10 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use isolation_core::{ScopeGrant, WebviewGrant};
+use log::warn;
 use malloc_size_of::malloc_size_of_is_0;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSender, SendResult};
-use servo_base::id::ScriptEventLoopId;
+use servo_base::id::{ScriptEventLoopId, WebViewId};
 use servo_url::{Host, ImmutableOrigin};
 
 use crate::cache_storage::CacheStorageThreadMessage;
@@ -19,22 +21,10 @@ pub mod indexeddb;
 pub mod webstorage_thread;
 
 /// Whose sender a message to a storage thread came through: the scope of a document or worker,
-/// and the partition that the constellation gave it (`None`: opaque, no storage).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct StorageScope {
-    pub event_loop: ScriptEventLoopId,
-    pub top_site: Option<Host>,
-    pub site: Option<Host>,
-}
-
-impl StorageScope {
-    /// `None` if this scope may not use the storage of an origin of site `claimed`. Otherwise the
-    /// top-level part of the key of that storage, see [`isolation_core::storage_key_part`].
-    pub fn key_part(&self, claimed: &Option<Host>) -> Option<Option<String>> {
-        isolation_core::storage_key_part(&self.top_site, &self.site, claimed)
-            .map(|top| top.map(|top| top.to_string()))
-    }
-}
+/// and the partition that the constellation gave it (`None`: opaque, no storage). Only its
+/// verified [`isolation_core::GrantLedger`] makes these. [`ScopeGrant::key_part`] says which
+/// storage of an origin it may use.
+pub type StorageScope = ScopeGrant<ScriptEventLoopId, Host>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StorageThreads {
@@ -59,12 +49,35 @@ impl StorageThreads {
         }
     }
 
+    /// Constellation only: the senders of a pipeline, after telling web storage which webviews they
+    /// may name.
+    pub fn granted(
+        &self,
+        scope: &StorageScope,
+        webviews: Vec<WebviewGrant<ScriptEventLoopId, WebViewId, Host>>,
+    ) -> StorageThreads {
+        for grant in webviews {
+            self.grant_webview(grant);
+        }
+        self.scoped_to(scope.clone())
+    }
+
+    /// Constellation only: a scope may name one more webview to web storage.
+    pub fn grant_webview(&self, grant: WebviewGrant<ScriptEventLoopId, WebViewId, Host>) {
+        if let Err(error) = self
+            .web_storage_thread
+            .send(WebStorageThreadMsg::Grant(grant))
+        {
+            warn!("Failed to grant web storage access: {error:?}");
+        }
+    }
+
     /// Copy whose senders all belong to `scope`, and stamp every message with it. So the storage
     /// threads learn who sent a message, and which partition that is, from the sender, never from
     /// the message. For web storage, the partition is in [`WebStorageThreadMsg::Grant`]s, which
     /// also name webviews; they are forgotten when every copy of the new sender is dropped.
     pub fn scoped_to(&self, scope: StorageScope) -> StorageThreads {
-        let event_loop = scope.event_loop;
+        let event_loop = scope.scope();
         let (client_scope, idb_scope, cache_scope) = (scope.clone(), scope.clone(), scope);
         StorageThreads {
             client_storage_thread: self.client_storage_thread.stamped(

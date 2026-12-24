@@ -2,16 +2,17 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use isolation_core::{DocumentPlan, GrantLedger, WebviewGrant};
 use net_traits::pub_domains::registered_domain_name;
 use profile::mem as profile_mem;
 use servo_base::generic_channel as base_channel;
 use servo_base::generic_channel::GenericSend;
-use servo_base::id::{ScriptEventLoopId, TEST_WEBVIEW_ID};
+use servo_base::id::{ScriptEventLoopId, TEST_WEBVIEW_ID, WebViewId};
 use servo_default_resources as _;
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage::DataDirectory;
+use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
-use storage_traits::{StorageScope, StorageThreads};
 
 pub(crate) struct WebStorageTest {
     data_directory: Option<DataDirectory>,
@@ -457,35 +458,42 @@ fn no_storage_type_conflict() {
     assert_eq!(result, None);
 }
 
+/// A grant for `scope`, made as in the constellation: for a frame of site `site` in a page of
+/// site `top`.
+fn issue(
+    scope: ScriptEventLoopId,
+    top: Option<Host>,
+    site: Option<Host>,
+) -> WebviewGrant<ScriptEventLoopId, WebViewId, Host> {
+    let mut ledger = GrantLedger::<_, u8, u8, WebViewId, (), _>::new(false);
+    let event_loop = ScriptEventLoopId::new();
+    ledger.add_loop(event_loop, 0, false).unwrap();
+    let page = DocumentPlan::load(None, false, false, None, top);
+    let page_scope = ScriptEventLoopId::new();
+    ledger
+        .open(event_loop, 0, (TEST_WEBVIEW_ID, ()), page_scope, page)
+        .unwrap();
+    let frame = DocumentPlan::load(Some(0), false, false, None, site);
+    let grant = ledger.open(event_loop, 1, (TEST_WEBVIEW_ID, ()), scope, frame);
+    grant.unwrap().webview_grants().remove(0)
+}
+
 /// A script event loop's channel reaches only its own site, even with a forged origin.
 #[test]
 fn scoped_channel_rejects_other_sites() {
     let (_data, _private_data, (_, threads)) = WebStorageTest::create_threads();
     let site_of = |url: &str| registered_domain_name(&ServoUrl::parse(url).unwrap());
     let a = ServoUrl::parse("https://a.com").unwrap().origin();
-    let (loop_a, loop_b) = (ScriptEventLoopId::new(), ScriptEventLoopId::new());
-    for (event_loop, site) in [
-        (loop_a, site_of("https://a.com")),
-        (loop_b, site_of("https://b.com")),
-    ] {
-        let grant = WebStorageThreadMsg::Grant {
-            event_loop,
-            webview: TEST_WEBVIEW_ID,
-            top_site: site.clone(),
-            site,
-        };
-        threads.send(grant).unwrap();
-    }
-    // The stamp only names the scope: for web storage, what it may do is in the grants.
-    let scope = |event_loop| StorageScope {
-        event_loop,
-        top_site: None,
-        site: None,
+    let issue = |url| {
+        let site = site_of(url);
+        issue(ScriptEventLoopId::new(), site.clone(), site)
     };
-    let (scoped_a, scoped_b) = (
-        threads.scoped_to(scope(loop_a)),
-        threads.scoped_to(scope(loop_b)),
-    );
+    let granted = |url| {
+        let grant = issue(url);
+        let scope = grant.clone().into_parts().0;
+        threads.granted(&scope, vec![grant])
+    };
+    let (scoped_a, scoped_b) = (granted("https://a.com"), granted("https://b.com"));
     let get = |threads: &StorageThreads| {
         let (sender, receiver) = base_channel::channel().unwrap();
         let msg = WebStorageThreadMsg::GetItem(
@@ -512,9 +520,9 @@ fn scoped_channel_rejects_other_sites() {
     assert_eq!(get(&scoped_a), Some(Some("v".into())));
     assert_eq!(get(&scoped_b), None, "b.com's loop read a.com's storage");
     assert_eq!(
-        get(&threads.scoped_to(scope(ScriptEventLoopId::new()))),
+        get(&threads.scoped_to(issue("https://a.com").into_parts().0)),
         None,
-        "ungranted loop got access"
+        "a loop got access without a grant for web storage"
     );
 }
 
@@ -528,19 +536,9 @@ fn iframe_in_two_top_level_sites_is_partitioned() {
     let site_of = |url: &str| registered_domain_name(&ServoUrl::parse(url).unwrap());
     let a = ServoUrl::parse("https://a.com").unwrap().origin();
     let scope = |top: &str, frame: &str| {
-        let event_loop = ScriptEventLoopId::new();
-        let grant = WebStorageThreadMsg::Grant {
-            event_loop,
-            webview: TEST_WEBVIEW_ID,
-            top_site: site_of(top),
-            site: site_of(frame),
-        };
-        threads.send(grant).unwrap();
-        threads.scoped_to(StorageScope {
-            event_loop,
-            top_site: site_of(top),
-            site: site_of(frame),
-        })
+        let grant = issue(ScriptEventLoopId::new(), site_of(top), site_of(frame));
+        let scope = grant.clone().into_parts().0;
+        threads.granted(&scope, vec![grant])
     };
     let tab_a = scope("https://a.com", "https://a.com");
     let a_in_b = scope("https://b.com", "https://a.com");

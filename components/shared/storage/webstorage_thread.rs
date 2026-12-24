@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use isolation_core::WebviewGrant;
 use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::mem::ReportsChan;
 use serde::{Deserialize, Serialize};
@@ -112,15 +113,11 @@ pub enum WebStorageThreadMsg {
     /// Measure memory used by this thread and send the report over the provided channel.
     CollectMemoryReport(ReportsChan),
 
-    /// Constellation only: scope `event_loop` (a pipeline's or an event loop's channel)
-    /// may name `webview` and serves frame site `site` under top-level site `top_site`.
+    /// Constellation only: a scope (a pipeline's or an event loop's channel) may name a webview
+    /// and serves a frame site under a top-level site. Only the verified
+    /// [`isolation_core::GrantLedger`] makes a [`WebviewGrant`].
     /// Data is keyed by (top-level site, origin); `None` sites get no data access.
-    Grant {
-        event_loop: ScriptEventLoopId,
-        webview: WebViewId,
-        top_site: Option<Host>,
-        site: Option<Host>,
-    },
+    Grant(WebviewGrant<ScriptEventLoopId, WebViewId, Host>),
 
     /// A message from a script event loop's own sender, stamped by it.
     /// Only checked data requests within the loop's grant are served.

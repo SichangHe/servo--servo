@@ -14,7 +14,7 @@ use std::ops::{Deref, DerefMut};
 use http::Method;
 use http::header::CONTENT_TYPE;
 use isolation_core::{
-    DocumentContent, DocumentSite, LoadContent, LoadRequest, LoadTarget, LoadUrlKind, load_content,
+    AuthorSite, DocumentPlan, LoadContent, LoadRequest, LoadTarget, LoadUrlKind, load_content,
 };
 use net_traits::pub_domains::registered_domain_name;
 use servo_base::id::PipelineId;
@@ -27,7 +27,7 @@ pub(crate) struct Author {
     /// `None`: not a document of this browser.
     pub(crate) pipeline_id: Option<PipelineId>,
     /// The site its channels were granted; `None` is opaque.
-    pub(crate) site: Option<Host>,
+    pub(crate) site: AuthorSite<Host>,
     /// `None` is opaque.
     pub(crate) origin: Option<ImmutableOrigin>,
     /// Whether it is a local file, or was written by one.
@@ -122,7 +122,7 @@ impl KnownLoad {
         Self {
             author: is_blank.then_some(Author {
                 pipeline_id: None,
-                site: None,
+                site: AuthorSite::unknown(),
                 origin: None,
                 reads_files: false,
             }),
@@ -154,7 +154,7 @@ impl KnownLoad {
             LoadContent::Creator | LoadContent::Parent => {
                 Some(author.map(|(author, _)| author).unwrap_or(Author {
                     pipeline_id: None,
-                    site: None,
+                    site: AuthorSite::unknown(),
                     origin: None,
                     reads_files: false,
                 }))
@@ -185,12 +185,17 @@ impl KnownLoad {
         self.author.as_ref()
     }
 
-    pub(crate) fn document_site(&self, sandboxed: bool) -> DocumentSite<Host> {
-        let content = match &self.author {
-            Some(author) => DocumentContent::Authored(author.site.clone()),
-            None => DocumentContent::Requested,
-        };
-        DocumentSite::new(sandboxed, content, registered_domain_name(&self.data.url))
+    /// What the ledger needs to know to give the document a pipeline. `parent`: the document
+    /// around it, if it is in an iframe.
+    pub(crate) fn plan(
+        &self,
+        parent: Option<PipelineId>,
+        is_private: bool,
+        sandboxed: bool,
+    ) -> DocumentPlan<PipelineId, Host> {
+        let author = self.author.as_ref().map(|author| author.site.clone());
+        let url_site = registered_domain_name(&self.data.url);
+        DocumentPlan::load(parent, is_private, sandboxed, author, url_site)
     }
 
     /// Whether the document may read local files, if it is not sandboxed.

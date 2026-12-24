@@ -270,12 +270,9 @@ impl WebStorageManager {
     fn start(&mut self) {
         while let Ok(msg) = self.port.recv() {
             let msg = match msg {
-                WebStorageThreadMsg::Grant {
-                    event_loop,
-                    webview,
-                    top_site,
-                    site,
-                } => {
+                WebStorageThreadMsg::Grant(grant) => {
+                    let (grant, webview) = grant.into_parts();
+                    let (event_loop, top_site, site) = grant.into_parts();
                     self.grants.grant(event_loop, webview, top_site, site);
                     continue;
                 },
@@ -331,7 +328,7 @@ impl WebStorageManager {
             WebStorageThreadMsg::ClearDataForSites(..) |
             WebStorageThreadMsg::Exit(..) |
             WebStorageThreadMsg::CollectMemoryReport(..) |
-            WebStorageThreadMsg::Grant { .. } |
+            WebStorageThreadMsg::Grant(..) |
             WebStorageThreadMsg::ScopeClosed(..) |
             WebStorageThreadMsg::FromScript(..) => StorageRequest::Other,
         };
@@ -391,7 +388,7 @@ impl WebStorageManager {
                 let _ = sender.send(());
                 return false;
             },
-            WebStorageThreadMsg::Grant { .. } |
+            WebStorageThreadMsg::Grant(..) |
             WebStorageThreadMsg::ScopeClosed(..) |
             WebStorageThreadMsg::FromScript(..) => {
                 warn!("Unexpected nested web storage grant or script message");

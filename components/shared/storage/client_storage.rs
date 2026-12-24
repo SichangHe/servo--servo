@@ -42,7 +42,7 @@ impl ClientStorageThreadHandle {
     }
 
     /// The same for the storage of `origin` in the partition `top`, see
-    /// [`StorageScope::key_part`].
+    /// [`isolation_core::ScopeGrant::key_part`].
     pub fn obtain_a_partitioned_storage_bottle_map(
         &self,
         storage_type: StorageType,
@@ -177,7 +177,7 @@ pub enum ClientStorageThreadMessage {
         storage_type: StorageType,
         webview: Option<WebViewId>,
         storage_identifier: StorageIdentifier,
-        /// Top-level part of the partition, see [`StorageScope::key_part`].
+        /// Top-level part of the partition, see [`isolation_core::ScopeGrant::key_part`].
         top: Option<String>,
         origin: ImmutableOrigin,
         sender: GenericSender<Result<StorageProxyMap, String>>,

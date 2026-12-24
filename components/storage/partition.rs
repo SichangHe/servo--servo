@@ -23,11 +23,14 @@ use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 /// The top-level part of the storage key for a message of `scope` that names `origin`, or `None`
 /// if the message is refused.
 fn admit(scope: &StorageScope, origin: Option<&ImmutableOrigin>) -> Option<Option<String>> {
-    let key_part = origin.and_then(|origin| scope.key_part(&origin_registered_domain_name(origin)));
+    let key_part = origin.and_then(|origin| {
+        let top = scope.key_part(&origin_registered_domain_name(origin))?;
+        Some(top.map(|top| top.to_string()))
+    });
     if key_part.is_none() {
         warn!(
             "Refusing a storage message of {:?} outside its partition",
-            scope.event_loop
+            scope.scope()
         );
     }
     key_part

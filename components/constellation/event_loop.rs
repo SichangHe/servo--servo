@@ -6,7 +6,6 @@
 //! view of a script thread. When an `EventLoop` is dropped, an `ExitScriptThread`
 //! message is sent to the script thread, asking it to shut down.
 
-use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -14,7 +13,6 @@ use background_hang_monitor_api::{BackgroundHangMonitorControlMsg, HangAlert};
 use embedder_traits::ScriptToEmbedderChan;
 #[cfg(feature = "multiprocess")]
 use embedder_traits::resources::ResourceBytes;
-use isolation_core::LoopBinding;
 use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
@@ -27,8 +25,6 @@ use servo_config::opts::{self, Opts};
 #[cfg(feature = "multiprocess")]
 use servo_config::prefs::{self, Preferences};
 use servo_constellation_traits::ServiceWorkerManagerFactory;
-use servo_url::Host;
-use storage_traits::StorageScope;
 
 use crate::Constellation;
 
@@ -36,9 +32,6 @@ use crate::Constellation;
 pub struct EventLoop {
     script_chan: GenericSender<ScriptThreadMessage>,
     id: ScriptEventLoopId,
-    is_private: bool,
-    /// Which partition's channels this loop may be handed (verified in `isolation_core`).
-    binding: RefCell<LoopBinding<Host>>,
     /// When running in another process, this is an `IpcSender` to the BackgroundHangMonitor
     /// on the other side of the process boundary. When running in the same process, the
     /// BackgroundHangMonitor is shared among all [`EventLoop`]s so this will be `None`.
@@ -72,25 +65,25 @@ impl EventLoop {
         // Everything that is sent to threads that serve all sites goes through this.
         let scope = constellation.add_script_scope(event_loop_id);
         let pipeline_namespace_id = constellation.next_pipeline_namespace_id();
-        let script_to_constellation_sender =
-            constellation.add_script_event_loop(event_loop_id, pipeline_namespace_id)?;
+        // This and the channels below serve no site: everything a document sends goes through
+        // the channels of its pipeline.
+        let (script_to_constellation_sender, own_scope) = constellation.add_script_event_loop(
+            event_loop_id,
+            pipeline_namespace_id,
+            is_private,
+        )?;
         let resource_threads = if is_private {
             &constellation.private_resource_threads
         } else {
             &constellation.public_resource_threads
         }
-        .scoped_to(event_loop_id);
+        .granted(&own_scope, None, false);
         let storage_threads = if is_private {
             &constellation.private_storage_threads
         } else {
             &constellation.public_storage_threads
         }
-        // Nothing that belongs to no pipeline has storage.
-        .scoped_to(StorageScope {
-            event_loop: event_loop_id,
-            top_site: None,
-            site: None,
-        });
+        .scoped_to(own_scope);
 
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
@@ -127,12 +120,12 @@ impl EventLoop {
 
         #[cfg(feature = "multiprocess")]
         let event_loop = if opts::get().multiprocess {
-            Self::spawn_in_process(constellation, initial_script_state, is_private)?
+            Self::spawn_in_process(constellation, initial_script_state)?
         } else {
-            Self::spawn_in_thread(constellation, initial_script_state, is_private)
+            Self::spawn_in_thread(constellation, initial_script_state)
         };
         #[cfg(not(feature = "multiprocess"))]
-        let event_loop = Self::spawn_in_thread(constellation, initial_script_state, is_private);
+        let event_loop = Self::spawn_in_thread(constellation, initial_script_state);
 
         let event_loop = Rc::new(event_loop);
         constellation.add_event_loop(&event_loop);
@@ -142,7 +135,6 @@ impl EventLoop {
     fn spawn_in_thread<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         constellation: &mut Constellation<STF, SWF>,
         initial_script_state: InitialScriptState,
-        is_private: bool,
     ) -> Self {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
@@ -161,11 +153,6 @@ impl EventLoop {
         Self {
             script_chan,
             id,
-            is_private,
-            binding: RefCell::new(LoopBinding::new(
-                constellation.split_event_loops,
-                is_private,
-            )),
             background_hang_monitor_sender: None,
             dont_send_or_sync: PhantomData,
         }
@@ -175,7 +162,6 @@ impl EventLoop {
     fn spawn_in_process<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         constellation: &mut Constellation<STF, SWF>,
         initial_script_state: InitialScriptState,
-        is_private: bool,
     ) -> Result<Self, SendError> {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
@@ -205,11 +191,6 @@ impl EventLoop {
         Ok(Self {
             script_chan,
             id,
-            is_private,
-            binding: RefCell::new(LoopBinding::new(
-                constellation.split_event_loops,
-                is_private,
-            )),
             background_hang_monitor_sender: Some(background_hand_monitor_sender),
             dont_send_or_sync: PhantomData,
         })
@@ -217,32 +198,6 @@ impl EventLoop {
 
     pub(crate) fn id(&self) -> ScriptEventLoopId {
         self.id
-    }
-
-    pub(crate) fn is_private(&self) -> bool {
-        self.is_private
-    }
-
-    /// Whether this loop may host a document of `site` under `top_site`.
-    pub(crate) fn admits(
-        &self,
-        is_private: bool,
-        top_site: &Option<Host>,
-        site: &Option<Host>,
-    ) -> bool {
-        self.binding.borrow().admits(is_private, top_site, site)
-    }
-
-    /// Record that this loop is about to receive the channels of a pipeline of `site` under
-    /// `top_site`. They must not be sent if this returns false.
-    #[must_use]
-    pub(crate) fn bind(
-        &self,
-        is_private: bool,
-        top_site: Option<Host>,
-        site: Option<Host>,
-    ) -> bool {
-        self.binding.borrow_mut().bind(is_private, top_site, site)
     }
 
     /// Send a message to the event loop.

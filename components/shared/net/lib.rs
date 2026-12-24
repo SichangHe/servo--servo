@@ -17,6 +17,7 @@ use headers::{ContentType, HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader}
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use hyper_serde::Serde;
 use hyper_util::client::legacy::Error as HyperError;
+use isolation_core::ScopeGrant;
 use malloc_size_of::malloc_size_of_is_0;
 use malloc_size_of_derive::MallocSizeOf;
 use mime::Mime;
@@ -634,40 +635,21 @@ impl ResourceThreads {
         }
     }
 
-    /// Constellation only: a first-party grant (top-level site == `site`), see
-    /// [`CoreResourceMsg::GrantEventLoop`].
-    pub fn grant_event_loop(&self, event_loop: ScriptEventLoopId, site: Option<Host>) {
-        self.grant_partition(event_loop, site.clone(), site);
-    }
-
-    /// Constellation only: the scope `event_loop` (a pipeline's channel, see
-    /// [`ResourceThreads::scoped_to`]) serves frame site `site` under top-level site `top_site`.
-    pub fn grant_partition(
+    /// Constellation only: tell the resource thread about `grant`, and make the channel of that
+    /// scope, which gets there later than the grant. If it is the channel of a document that is
+    /// requested, that is from `document`. If `reads_files`, it may read local files.
+    pub fn granted(
         &self,
-        event_loop: ScriptEventLoopId,
-        top_site: Option<Host>,
-        site: Option<Host>,
-    ) {
-        self.grant_document(event_loop, top_site, site, None, false);
-    }
-
-    /// Constellation only: the same for the scope of the document that is requested from
-    /// `document`. If `reads_files`, it may read local files.
-    pub fn grant_document(
-        &self,
-        event_loop: ScriptEventLoopId,
-        top_site: Option<Host>,
-        site: Option<Host>,
+        grant: &ScopeGrant<ScriptEventLoopId, Host>,
         document: Option<ServoUrl>,
         reads_files: bool,
-    ) {
+    ) -> ResourceThreads {
         let _ = self.core_thread.send(CoreResourceMsg::GrantEventLoop {
-            event_loop,
-            top_site,
-            site,
+            grant: grant.clone(),
             document,
             reads_files,
         });
+        self.scoped_to(grant.scope())
     }
 
     pub fn cache_entries(&self) -> Vec<CacheEntryDescriptor> {
@@ -955,16 +937,15 @@ pub enum CoreResourceMsg {
     RevokeTokenForFile(BlobTokenRevocationRequest),
     RefreshTokenForFile(BlobTokenRefreshRequest),
     StoreCacheToDisk(GenericSender<()>),
-    /// Trusted (constellation only): the event loop `event_loop` serves `site`
-    /// (`None`: opaque, gets a private partition of its own). The first grant fixes the site.
+    /// Trusted (constellation only): what a scope serves. Only the verified
+    /// [`isolation_core::GrantLedger`] of the constellation makes a [`ScopeGrant`]. Its site can be
+    /// `None`: opaque, gets a private partition of its own. The first grant fixes the site.
     /// Cookies, HTTP cache, auth cache, HSTS and connection pool of that loop's fetches
     /// live in the partition for this site. Ignored when it arrives through `FromScript`.
-    /// `top_site` is the site of the top-level document of the frame tree; the partition
-    /// is (top_site, site), opaque if either is `None`.
+    /// The top-level site is that of the top-level document of the frame tree; the partition
+    /// is (top-level site, site), opaque if either is `None`.
     GrantEventLoop {
-        event_loop: ScriptEventLoopId,
-        top_site: Option<Host>,
-        site: Option<Host>,
+        grant: ScopeGrant<ScriptEventLoopId, Host>,
         /// The URL of the document that the scope belongs to. The scope may request it, also if
         /// the document is sandboxed or a local file.
         document: Option<ServoUrl>,

@@ -666,7 +666,7 @@ pub enum IndexedDBThreadMsg {
     FromScript(StorageScope, Box<IndexedDBThreadMsg>),
 
     /// From this thread's own workers: a message about the databases of one partition, see
-    /// [`StorageScope::key_part`].
+    /// [`isolation_core::ScopeGrant::key_part`].
     InPartition(Option<String>, Box<IndexedDBThreadMsg>),
 }
 

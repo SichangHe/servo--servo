@@ -19,6 +19,7 @@ use servo_base::id::TEST_PIPELINE_ID;
 
 use cookie::Cookie;
 use hyper_serde::Serde;
+use isolation_core::{DocumentPlan, GrantLedger, ScopeGrant};
 use net::connector::CACertificates;
 use net::cookie::ServoCookie;
 use net::cookie_storage::CookieStorage;
@@ -57,6 +58,31 @@ fn host(s: &str) -> Option<Host> {
     Some(Host::Domain(s.to_owned()))
 }
 
+/// A grant for `scope`, made as in the constellation: for a frame of site `site` in a page of
+/// site `top`.
+fn issue(
+    scope: ScriptEventLoopId,
+    top: Option<Host>,
+    site: Option<Host>,
+) -> ScopeGrant<ScriptEventLoopId, Host> {
+    let mut ledger = GrantLedger::<_, u8, u8, (), (), _>::new(false);
+    let event_loop = ScriptEventLoopId::new();
+    ledger.add_loop(event_loop, 0, false).unwrap();
+    let page = DocumentPlan::load(None, false, false, None, top);
+    let page_scope = ScriptEventLoopId::new();
+    ledger
+        .open(event_loop, 0, ((), ()), page_scope, page)
+        .unwrap();
+    let frame = DocumentPlan::load(Some(0), false, false, None, site);
+    let grant = ledger.open(event_loop, 1, ((), ()), scope, frame);
+    grant.unwrap().scope().clone()
+}
+
+/// The channel of `scope`, for a page of `site`.
+fn granted(base: &ResourceThreads, scope: ScriptEventLoopId, site: &str) -> ResourceThreads {
+    base.granted(&issue(scope, host(site), host(site)), None, false)
+}
+
 fn set(t: &ResourceThreads, url: &ServoUrl, c: &str) {
     let (s, r) = generic_channel::channel::<()>().unwrap();
     let cookie = Cookie::parse(c.to_owned()).unwrap();
@@ -89,20 +115,12 @@ fn get(t: &ResourceThreads, url: &ServoUrl) -> Option<Option<String>> {
 fn cookies_are_partitioned_by_granted_site() {
     let dir = TempDir::new().unwrap();
     let base = start(&dir);
-    let (a, b, a2, ungranted) = (
-        ScriptEventLoopId::new(),
-        ScriptEventLoopId::new(),
-        ScriptEventLoopId::new(),
-        ScriptEventLoopId::new(),
-    );
-    base.grant_event_loop(a, host("a.test"));
-    base.grant_event_loop(b, host("b.test"));
-    base.grant_event_loop(a2, host("a.test"));
+    let new = ScriptEventLoopId::new;
     let (ta, tb, ta2, tu) = (
-        base.scoped_to(a),
-        base.scoped_to(b),
-        base.scoped_to(a2),
-        base.scoped_to(ungranted),
+        granted(&base, new(), "a.test"),
+        granted(&base, new(), "b.test"),
+        granted(&base, new(), "a.test"),
+        base.scoped_to(new()),
     );
     let url = ServoUrl::parse("http://a.test/").unwrap();
 
@@ -132,16 +150,20 @@ fn grant_is_fixed_by_first_grant_and_unscoped_clear_covers_partitions() {
     let dir = TempDir::new().unwrap();
     let base = start(&dir);
     let a = ScriptEventLoopId::new();
-    base.grant_event_loop(a, host("a.test"));
-    base.grant_event_loop(a, host("b.test")); // ignored
-    let ta = base.scoped_to(a);
+    let ta = granted(&base, a, "a.test");
+    // Ignored. One ledger would not even issue it.
+    base.core_thread
+        .send(CoreResourceMsg::GrantEventLoop {
+            grant: issue(a, host("b.test"), host("b.test")),
+            document: None,
+            reads_files: false,
+        })
+        .unwrap();
     let url_a = ServoUrl::parse("http://a.test/").unwrap();
     let url_b = ServoUrl::parse("http://b.test/").unwrap();
     set(&ta, &url_a, "k=v");
     set(&ta, &url_b, "k=w"); // refused
-    let b = ScriptEventLoopId::new();
-    base.grant_event_loop(b, host("b.test"));
-    let tb = base.scoped_to(b);
+    let tb = granted(&base, ScriptEventLoopId::new(), "b.test");
     assert_eq!(get(&tb, &url_b), Some(None));
     // embedder-level clear reaches every partition
     let (s, r) = generic_channel::channel().unwrap();
@@ -168,9 +190,7 @@ fn script_cannot_send_global_operations() {
         s
     )));
     assert!(!script_may_send(&CoreResourceMsg::GrantEventLoop {
-        event_loop: ScriptEventLoopId::new(),
-        top_site: None,
-        site: None,
+        grant: issue(ScriptEventLoopId::new(), None, None),
         document: None,
         reads_files: false,
     }));
@@ -234,19 +254,15 @@ fn http_cache_is_partitioned_by_granted_site() {
     });
     let dir = TempDir::new().unwrap();
     let base = start(&dir);
-    let (a, a2, b) = (
-        ScriptEventLoopId::new(),
-        ScriptEventLoopId::new(),
-        ScriptEventLoopId::new(),
-    );
-    base.grant_event_loop(a, host("a.test"));
-    base.grant_event_loop(a2, host("a.test"));
-    base.grant_event_loop(b, host("b.test"));
+    let new = ScriptEventLoopId::new;
 
-    fetch_to_end(&base.scoped_to(a), &url);
+    fetch_to_end(&granted(&base, new(), "a.test"), &url);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     // same partition: served from cache
-    let (ta2, tb) = (base.scoped_to(a2), base.scoped_to(b));
+    let (ta2, tb) = (
+        granted(&base, new(), "a.test"),
+        granted(&base, new(), "b.test"),
+    );
     fetch_to_end(&ta2, &url);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     // other partition: must go to the network
@@ -274,18 +290,16 @@ fn iframe_in_two_top_level_sites_is_partitioned() {
     let dir = TempDir::new().unwrap();
     let base = start(&dir);
     let scope = |top: &str, frame: &str| {
-        let scope = ScriptEventLoopId::new();
-        base.grant_partition(scope, host(top), host(frame));
-        base.scoped_to(scope)
+        let grant = issue(ScriptEventLoopId::new(), host(top), host(frame));
+        base.granted(&grant, None, false)
     };
     let tab_a = scope("a.test", "a.test");
     let a_in_b = scope("b.test", "a.test");
     let a_in_b2 = scope("b.test", "a.test");
     let a_in_c = scope("c.test", "a.test");
     let opaque_top = {
-        let scope = ScriptEventLoopId::new();
-        base.grant_partition(scope, None, host("a.test"));
-        base.scoped_to(scope)
+        let grant = issue(ScriptEventLoopId::new(), None, host("a.test"));
+        base.granted(&grant, None, false)
     };
     let url = ServoUrl::parse("http://a.test/").unwrap();
 
@@ -337,9 +351,8 @@ fn clearing_after_a_restart_covers_partitions_on_disk() {
     let url_b = ServoUrl::parse("http://b.test/").unwrap();
     let year = "; max-age=30000000";
     let scope = |base: &ResourceThreads, top: &str, site: &str| {
-        let scope = ScriptEventLoopId::new();
-        base.grant_partition(scope, host(top), host(site));
-        base.scoped_to(scope)
+        let grant = issue(ScriptEventLoopId::new(), host(top), host(site));
+        base.granted(&grant, None, false)
     };
     let store = || {
         let base = start(&dir);
@@ -399,9 +412,8 @@ fn clearing_after_a_restart_covers_partitions_on_disk() {
 
 /// A new event loop with a document of `site` under `top`.
 fn page(base: &ResourceThreads, top: &str, site: &str) -> ResourceThreads {
-    let scope = ScriptEventLoopId::new();
-    base.grant_partition(scope, host(top), host(site));
-    base.scoped_to(scope)
+    let grant = issue(ScriptEventLoopId::new(), host(top), host(site));
+    base.granted(&grant, None, false)
 }
 
 /// A cookie that the embedder sets reaches pages of its site in their own tab, now and after a
@@ -457,14 +469,13 @@ fn old_cookies_move_to_first_party_partitions() {
     let read = |base: &ResourceThreads, top: &str, url: &str| {
         let url = ServoUrl::parse(url).unwrap();
         let site = registered_domain_name(&url);
-        let scope = ScriptEventLoopId::new();
         let top = if top.is_empty() {
             site.clone()
         } else {
             host(top)
         };
-        base.grant_partition(scope, top, site);
-        get(&base.scoped_to(scope), &url).expect("refused")
+        let grant = issue(ScriptEventLoopId::new(), top, site);
+        get(&base.granted(&grant, None, false), &url).expect("refused")
     };
     let some = |cookies: &str| Some(cookies.to_owned());
 
@@ -511,11 +522,7 @@ fn old_cookies_move_to_first_party_partitions() {
 fn partitions_keep_hsts_and_logins() {
     let dir = TempDir::new().unwrap();
     let base = start(&dir);
-    let grant = |base: &ResourceThreads, site: &str| {
-        let scope = ScriptEventLoopId::new();
-        base.grant_event_loop(scope, host(site));
-        base.scoped_to(scope)
-    };
+    let grant = |base: &ResourceThreads, site: &str| granted(base, ScriptEventLoopId::new(), site);
     let (hits, seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (counter, authorized) = (hits.clone(), seen.clone());
     let (_server, url) = make_server(move |request, response| {
@@ -562,9 +569,8 @@ fn opaque_partitions_are_forgotten() {
     let before = threads();
     let scopes: Vec<_> = (0..200)
         .map(|_| {
-            let scope = ScriptEventLoopId::new();
-            base.grant_partition(scope, None, None);
-            base.scoped_to(scope)
+            let grant = issue(ScriptEventLoopId::new(), None, None);
+            base.granted(&grant, None, false)
         })
         .collect();
     let url = ServoUrl::parse("http://a.test/").unwrap();
@@ -574,8 +580,7 @@ fn opaque_partitions_are_forgotten() {
     }
     // A scope whose senders are gone is unknown, also if somebody finds out its id.
     let scope = ScriptEventLoopId::new();
-    base.grant_event_loop(scope, host("a.test"));
-    let first = base.scoped_to(scope);
+    let first = granted(&base, scope, "a.test");
     let copy = first.clone();
     drop(first);
     assert_eq!(get(&copy, &url), Some(None));

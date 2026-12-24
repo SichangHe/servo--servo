@@ -5,6 +5,7 @@
 //! What documents get from the storage threads, whatever they send: the partition is in the stamp
 //! of their senders.
 
+use isolation_core::{DocumentPlan, GrantLedger};
 use profile::mem as profile_mem;
 use profile_traits::generic_callback::GenericCallback as ProfiledCallback;
 use profile_traits::time::ProfilerChan;
@@ -28,6 +29,22 @@ fn site(name: &str) -> Option<Host> {
     (name != "opaque").then(|| Host::Domain(name.to_owned()))
 }
 
+/// A grant for `scope`, made as in the constellation: for a frame of site `site` in a page of
+/// site `top`.
+fn issue(scope: ScriptEventLoopId, top: Option<Host>, site: Option<Host>) -> StorageScope {
+    let mut ledger = GrantLedger::<_, u8, u8, (), (), _>::new(false);
+    let event_loop = ScriptEventLoopId::new();
+    ledger.add_loop(event_loop, 0, false).unwrap();
+    let page = DocumentPlan::load(None, false, false, None, top);
+    let page_scope = ScriptEventLoopId::new();
+    ledger
+        .open(event_loop, 0, ((), ()), page_scope, page)
+        .unwrap();
+    let frame = DocumentPlan::load(Some(0), false, false, None, site);
+    let grant = ledger.open(event_loop, 1, ((), ()), scope, frame);
+    grant.unwrap().scope().clone()
+}
+
 struct Test {
     threads: StorageThreads,
     _directory: DataDirectory,
@@ -45,11 +62,8 @@ impl Test {
     }
 
     fn scope(&self, top: &str, frame: &str) -> StorageThreads {
-        self.threads.scoped_to(StorageScope {
-            event_loop: ScriptEventLoopId::new(),
-            top_site: site(top),
-            site: site(frame),
-        })
+        self.threads
+            .scoped_to(issue(ScriptEventLoopId::new(), site(top), site(frame)))
     }
 }
 
@@ -225,11 +239,7 @@ fn internal_messages_are_refused() {
     assert!(exited.recv().is_err());
     // A stamp inside of the real one.
     let forged = IndexedDBThreadMsg::FromScript(
-        StorageScope {
-            event_loop: ScriptEventLoopId::new(),
-            top_site: site("b.test"),
-            site: site("b.test"),
-        },
+        issue(ScriptEventLoopId::new(), site("b.test"), site("b.test")),
         Box::new({
             let (sender, answer) = ProfiledCallback::new_blocking(ProfilerChan(None)).unwrap();
             std::thread::spawn(move || assert!(answer.recv().is_err()));

@@ -8783,6 +8783,7 @@ dependencies = [
 name = "servo-isolation-core"
 version = "0.9.0"
 dependencies = [
+ "serde",
  "verus_builtin_macros",
 ]
 
@@ -9315,6 +9316,7 @@ dependencies = [
  "servo-default-resources",
  "servo-embedder-traits",
  "servo-hyper-serde",
+ "servo-isolation-core",
  "servo-malloc-size-of",
  "servo-paint-api",
  "servo-pixels",
@@ -9778,6 +9780,7 @@ dependencies = [
 name = "servo-storage-traits"
 version = "0.9.0"
 dependencies = [
+ "log",
  "malloc_size_of_derive",
  "serde",
  "servo-base",

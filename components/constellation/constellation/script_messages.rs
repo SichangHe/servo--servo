@@ -8,7 +8,7 @@
 //! own sender, which stamps what they send with their [`ScriptEventLoopId`]. The pipeline and
 //! webview ids in a message are chosen by the thread that sends it, so they are only claims.
 //! [`Constellation::script_message_claims`] reduces a message to the claims it makes, and the
-//! verified `isolation_core::ScriptSenders` decides whether the sender may make them.
+//! verified `isolation_core::GrantLedger` decides whether the sender may make them.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -17,7 +17,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::{JavaScriptEvaluationId, WakeLockType};
 use isolation_core::{
-    Claim, LoadContent, LoadTarget, MessageClass, PortHolders, PortSender, ScriptSenders,
+    Claim, GrantLedger, LoadContent, LoadTarget, MessageClass, PortHolders, PortSender, ScopeGrant,
     SourceFacts,
 };
 use layout_api::ScriptThreadFactory;
@@ -50,6 +50,17 @@ pub(super) type StampedScriptMessage = (
     Option<(WebViewId, PipelineId, ScriptToConstellationMessage)>,
 );
 
+/// Verified: who sends messages, which pipelines there are, and what they were granted. The only
+/// source of grants.
+pub(super) type Grants = GrantLedger<
+    ScriptEventLoopId,
+    PipelineId,
+    PipelineNamespaceId,
+    WebViewId,
+    BrowsingContextId,
+    Host,
+>;
+
 /// Of the browsing context groups. Only compared while the group is alive.
 type GroupAddress = usize;
 
@@ -67,14 +78,8 @@ pub(super) struct RelayedNavigation {
     pub(super) target_snapshot_params: TargetSnapshotParams,
 }
 
-/// What the constellation knows about the senders and about the ids that only they may use.
+/// What the constellation knows about the ids that only some senders may use.
 pub(super) struct ScriptMessageState {
-    senders: ScriptSenders<
-        ScriptEventLoopId,
-        PipelineId,
-        PipelineNamespaceId,
-        (WebViewId, BrowsingContextId),
-    >,
     /// What the senders may name in messages to other threads than the constellation.
     scopes: ScriptScopes,
     ports: PortHolders<ScriptEventLoopId, MessagePortId>,
@@ -93,7 +98,6 @@ pub(super) struct ScriptMessageState {
 impl Default for ScriptMessageState {
     fn default() -> Self {
         Self {
-            senders: ScriptSenders::new(),
             scopes: Default::default(),
             ports: PortHolders::new(),
             port_routers: Default::default(),
@@ -263,18 +267,26 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         })
     }
 
-    /// The sender of a new script event loop, whose main thread makes ids in `namespace`.
+    /// The sender of a new script event loop, whose main thread makes ids in `namespace`, and the
+    /// grant for its own channels.
     pub(crate) fn add_script_event_loop(
         &mut self,
         id: ScriptEventLoopId,
         namespace: PipelineNamespaceId,
-    ) -> Result<ScriptToConstellationSender, SendError> {
+        is_private: bool,
+    ) -> Result<
+        (
+            ScriptToConstellationSender,
+            ScopeGrant<ScriptEventLoopId, Host>,
+        ),
+        SendError,
+    > {
         let sender = self.stamped_script_sender(id)?;
-        let state = &mut self.script_messages;
-        if !state.senders.add_sender(id, false) || !state.senders.add_namespace(id, namespace) {
+        let Some(grant) = self.grants.add_loop(id, namespace, is_private) else {
             error!("Event loop {id:?} already exists");
-        }
-        Ok(sender)
+            return Err(SendError::Disconnected);
+        };
+        Ok((sender, grant))
     }
 
     /// The scope for the other senders of a new script event loop or workers.
@@ -286,18 +298,15 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         self.script_messages.scopes.get(id)
     }
 
-    /// The sender that all shared or all service workers of one manager use.
+    /// The sender that all shared or all service workers of one manager use. Its messages are
+    /// refused until the workers are added to the grants.
     pub(super) fn add_worker_sender(
         &mut self,
         id: ScriptEventLoopId,
         origin: ImmutableOrigin,
     ) -> Result<ScriptToConstellationSender, SendError> {
         let sender = self.stamped_script_sender(id)?;
-        let state = &mut self.script_messages;
-        if !state.senders.add_sender(id, true) {
-            error!("Workers {id:?} already exist");
-        }
-        state.worker_origins.insert(id, origin);
+        self.script_messages.worker_origins.insert(id, origin);
         Ok(sender)
     }
 
@@ -309,11 +318,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         pipeline_id: PipelineId,
         is_service_worker: bool,
     ) {
-        let senders = &mut self.script_messages.senders;
-        let Some(home) = senders.home(pipeline_id).copied() else {
+        let Some(home) = self.grants.add_client(id, pipeline_id) else {
             return;
         };
-        senders.add_client(id, pipeline_id, home.context);
         if is_service_worker {
             let clients = &mut self.script_messages.service_worker_clients;
             clients.entry(id).or_default().insert(home.event_loop);
@@ -326,38 +333,25 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         sender: ScriptEventLoopId,
     ) -> PipelineNamespaceId {
         let namespace = self.next_pipeline_namespace_id();
-        self.script_messages
-            .senders
-            .add_namespace(sender, namespace);
+        self.grants.add_namespace(sender, namespace);
         namespace
     }
 
-    /// Record that `pipeline_id` lives in `event_loop`. False if it already lives somewhere.
-    #[must_use]
-    pub(super) fn add_pipeline_home(
+    /// `event_loop` may name `pipeline_id`, which was opened for it, to other threads, too.
+    pub(super) fn add_pipeline_to_scope(
         &mut self,
         event_loop: ScriptEventLoopId,
         pipeline_id: PipelineId,
         webview_id: WebViewId,
         browsing_context_id: BrowsingContextId,
-    ) -> bool {
-        let added = self.script_messages.senders.add_pipeline(
-            event_loop,
-            pipeline_id,
-            (webview_id, browsing_context_id),
-        );
-        if !added {
-            error!("{pipeline_id}: Pipeline already exists");
-        } else {
-            let scopes = &self.script_messages.scopes;
-            scopes.add_pipeline(event_loop, pipeline_id, webview_id, browsing_context_id);
-        }
-        added
+    ) {
+        let scopes = &self.script_messages.scopes;
+        scopes.add_pipeline(event_loop, pipeline_id, webview_id, browsing_context_id);
     }
 
     /// The webview that a pipeline was made in.
     pub(super) fn webview_of_pipeline(&self, pipeline_id: PipelineId) -> Option<WebViewId> {
-        let home = self.script_messages.senders.home(pipeline_id)?;
+        let home = self.grants.home(pipeline_id)?;
         Some(home.context.0)
     }
 
@@ -399,13 +393,13 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     /// The origin of the document of a pipeline; `None` is opaque. Of the URL that its event
     /// loop claims, this can only be wrong within the site that the pipeline was granted.
     pub(super) fn pipeline_origin(&self, pipeline_id: PipelineId) -> Option<ImmutableOrigin> {
-        let site = self.pipeline_partition(pipeline_id)?.site?;
+        let site = self.grants.record(pipeline_id)?.site.as_ref()?;
         let pipeline = self.pipelines.get(&pipeline_id)?;
         let origin = match pipeline.url.scheme() {
             "about" => pipeline.load_data.author()?.origin.clone()?,
             _ => pipeline.url.origin(),
         };
-        (origin_registered_domain_name(&origin) == Some(site)).then_some(origin)
+        (origin_registered_domain_name(&origin).as_ref() == Some(site)).then_some(origin)
     }
 
     /// Whether the document of a pipeline is a local file, or was written by one.
@@ -418,9 +412,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     fn author(&self, pipeline_id: PipelineId) -> Option<(Author, ServoUrl)> {
         let author = Author {
             pipeline_id: Some(pipeline_id),
-            site: self
-                .pipeline_partition(pipeline_id)
-                .and_then(|partition| partition.site),
+            site: self.grants.author(pipeline_id),
             origin: self.pipeline_origin(pipeline_id),
             reads_files: self.pipeline_reads_files(pipeline_id),
         };
@@ -611,8 +603,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         {
             self.change_wake_locks(sender, WakeLockType::Screen, false);
         }
+        self.grants.close_sender(sender);
         let state = &mut self.script_messages;
-        state.senders.forget(sender);
         state.scopes.remove(sender);
         state.screen_wake_locks.remove(&sender);
         state.worker_origins.remove(&sender);
@@ -665,7 +657,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         };
         match context
             .parent_pipeline_id
-            .and_then(|parent| self.script_messages.senders.home(parent))
+            .and_then(|parent| self.grants.home(parent))
         {
             Some(home) => Claim::Object(Some(home.event_loop), id.namespace_id),
             None => Claim::Fact(false),
@@ -686,7 +678,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         Claim::Owned(
             self.worker_animation_frame_providers
                 .get(&id)
-                .and_then(|provider| self.script_messages.senders.home(provider.pipeline_id))
+                .and_then(|provider| self.grants.home(provider.pipeline_id))
                 .map(|home| home.event_loop),
         )
     }
@@ -1094,7 +1086,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         ),
     ) -> Option<WebViewId> {
         let class = message_class(message);
-        let context = match self.script_messages.senders.source(sender, *source, class) {
+        let context = match self.grants.source(sender, *source, class) {
             Some(context) => context,
             None if matches!(class, MessageClass::Sourceless) => (
                 *claimed_webview_id,
@@ -1110,29 +1102,17 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 url: None,
                 group: None,
             },
-            None => {
-                let partition = self.pipeline_partition(*source);
-                let (granted, top) = partition
-                    .map(|partition| (partition.site, partition.top_site))
-                    .unwrap_or_default();
-                SourceFacts {
-                    granted,
-                    origin: self.pipeline_origin(*source),
-                    top,
-                    url: self
-                        .pipelines
-                        .get(source)
-                        .and_then(|pipeline| registered_domain_name(&pipeline.url)),
-                    group: self.group_of(context.0),
-                }
+            // The sites come from the grants themselves.
+            None => SourceFacts {
+                granted: None,
+                origin: self.pipeline_origin(*source),
+                top: None,
+                url: None,
+                group: self.group_of(context.0),
             },
         };
         let claims = self.script_message_claims(sender, *source, context, message);
-        if !self
-            .script_messages
-            .senders
-            .admits(sender, *source, class, &facts, &claims)
-        {
+        if !self.grants.admits(sender, *source, class, facts, &claims) {
             return None;
         }
         self.note_admitted_script_message(sender, message);

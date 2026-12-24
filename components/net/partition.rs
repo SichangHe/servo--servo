@@ -693,19 +693,12 @@ impl PartitionGroup {
                 return Some((msg, state));
             },
             CoreResourceMsg::GrantEventLoop {
-                event_loop,
-                top_site,
-                site,
+                grant,
                 document,
                 reads_files,
             } => {
-                self.grant(
-                    *event_loop,
-                    top_site.clone(),
-                    site.clone(),
-                    document.clone(),
-                    *reads_files,
-                );
+                let (event_loop, top_site, site) = grant.clone().into_parts();
+                self.grant(event_loop, top_site, site, document.clone(), *reads_files);
                 return None;
             },
             CoreResourceMsg::ScopeClosed(event_loop) => {

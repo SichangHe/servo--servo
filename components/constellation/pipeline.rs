@@ -5,7 +5,6 @@
 use std::rc::Rc;
 
 use embedder_traits::{AnimationState, FocusSequenceNumber};
-use isolation_core::DocumentSite;
 use layout_api::ScriptThreadFactory;
 use log::{debug, error, warn};
 use net_traits::blob_url_store::UrlWithBlobClaim;
@@ -19,7 +18,7 @@ use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, W
 use servo_constellation_traits::{
     NavigationKey, ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
-use servo_url::{Host, ServoUrl};
+use servo_url::ServoUrl;
 
 use crate::Constellation;
 use crate::event_loop::EventLoop;
@@ -89,10 +88,6 @@ pub struct Pipeline {
     /// not update animations and their timers are slowed.
     has_active_document: bool,
 
-    /// The site that the channels of this pipeline were granted, and which URLs its event
-    /// loop may claim.
-    pub(crate) document_site: DocumentSite<Host>,
-
     /// What it takes to move the navigation that created this pipeline to another one. `None`
     /// if script created the pipeline itself.
     pub(crate) navigation: Option<PipelineNavigation>,
@@ -115,7 +110,6 @@ impl Pipeline {
         constellation: &Constellation<STF, SWF>,
         webview_hidden: bool,
         load_data: KnownLoad,
-        document_site: DocumentSite<Host>,
     ) -> Result<Self, SendError> {
         let id = new_pipeline_info.new_pipeline_id;
         let browsing_context_id = new_pipeline_info.browsing_context_id;
@@ -147,7 +141,6 @@ impl Pipeline {
             constellation.paint_proxy.clone(),
             webview_hidden,
             load_data,
-            document_site,
         );
         pipeline.navigation = Some(navigation);
         Ok(pipeline)
@@ -164,7 +157,6 @@ impl Pipeline {
         paint_proxy: PaintProxy,
         webview_hidden: bool,
         load_data: KnownLoad,
-        document_site: DocumentSite<Host>,
     ) -> Self {
         let pipeline = Self {
             id,
@@ -187,7 +179,6 @@ impl Pipeline {
             focus_sequence: FocusSequenceNumber::default(),
             // Assume that every new Pipeline has an active document until told otherwise.
             has_active_document: true,
-            document_site,
             navigation: None,
         };
 
